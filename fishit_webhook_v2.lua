@@ -18,9 +18,9 @@ local LocalPlayer     = Players.LocalPlayer
 ------------------------------------------------------------
 local CFG = {
     WEBHOOK_URL = "ISI_URL_DISCORD_WEBHOOK_DI_SINI",
-    BOT_UPDATE  = "FISHY UPDATE",
+    BOT_UPDATE  = "BOT FISH UPDATE",
     BOT_AFK     = "AFK NOTIFICATION",
-    BRAND       = "FISHY TV",
+    BRAND       = "RYZEEDEV",
     TZ_OFFSET   = 7 * 3600,            -- WIB
 
     -- AFK
