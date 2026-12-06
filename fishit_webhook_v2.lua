@@ -40,6 +40,11 @@ local CFG = {
     BOSS_KEYWORDS = { "defeated", "slain", "killed", "kalah" }, -- EDIT sesuai teks game
     BOSS_WATCH_GUI = true,             -- pantau teks GUI (toast/announcement) selain chat
     BOSS_COOLDOWN  = 60,
+
+    -- Debug
+    TEST_ON_START = true,   -- kirim pesan tes ke Discord pas script jalan
+    DEBUG         = true,   -- print status ke console tiap 30 detik
+    PET_COUNTS    = true,   -- false = pet yang lagi mancing TIDAK dianggap player mancing
 }
 for k, v in pairs((getgenv and getgenv().FishItConfig) or {}) do CFG[k] = v end
 
@@ -92,15 +97,24 @@ task.spawn(function()
         task.wait(1.2)
         local payload = table.remove(queue, 1)
         if payload and webhookReady() then
-            local ok, err = pcall(function()
-                httpRequest({
+            local ok, res = pcall(function()
+                return httpRequest({
                     Url = CFG.WEBHOOK_URL,
                     Method = "POST",
                     Headers = { ["Content-Type"] = "application/json" },
                     Body = HttpService:JSONEncode(payload),
                 })
             end)
-            if not ok then warn("[FishIt] gagal kirim:", err) end
+            if not ok then
+                warn("[FishIt] gagal kirim:", res)
+            else
+                local code = res and (res.StatusCode or res.status_code)
+                if code and (code < 200 or code >= 300) then
+                    warn("[FishIt] Discord nolak, status", code, res.Body)
+                elseif CFG.DEBUG then
+                    print("[FishIt] terkirim, status", code)
+                end
+            end
         end
     end
 end)
@@ -284,8 +298,10 @@ end
 local function isFishing(plr)
     local now = os.clock()
     local sig = plr:GetAttribute("FLAG_Fishing") == true
-        or plr:GetAttribute("PetFishingActive") == true
-        or plr:GetAttribute("EquippedPetState") == "Fishing"
+    if CFG.PET_COUNTS then
+        sig = sig or plr:GetAttribute("PetFishingActive") == true
+            or plr:GetAttribute("EquippedPetState") == "Fishing"
+    end
     if sig then
         lastSignal[plr] = now
         lastFishUnix[plr] = os.time()
@@ -342,4 +358,23 @@ Players.PlayerRemoving:Connect(function(plr)
     lastSignal[plr], lastFishUnix[plr], afkSent[plr] = nil, nil, nil
 end)
 
-print("[FishIt Webhook v2] aktif")
+print("[FishIt Webhook v2] aktif | support http:", httpRequest ~= nil, "| webhook valid:", webhookReady())
+
+if CFG.TEST_ON_START then
+    send({ username = CFG.BOT_UPDATE, content = "✅ Fish It webhook aktif (" .. wibTime() .. ")" })
+end
+
+if CFG.DEBUG then
+    task.spawn(function()
+        while true do
+            task.wait(30)
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if watched(plr) then
+                    local idle = math.floor((os.time() - (lastFishUnix[plr] or os.time())) / 60)
+                    print(("[FishIt:AFK] %s | fishing=%s | idle=%d menit"):format(
+                        plr.Name, tostring(isFishing(plr)), idle))
+                end
+            end
+        end
+    end)
+end
