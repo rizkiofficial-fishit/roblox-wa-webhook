@@ -1,52 +1,101 @@
 --[[
-    Fish It - Webhook Notifier v2
+    Fish It - Webhook Notifier v3 (dengan menu)
     Notif: Anomaly Tear, Boss Kalah (@everyone), Player AFK
-    Memakai sinyal asli dari scanner: FLAG_Fishing / PetFishingActive /
-    EquippedPetState dan attribute LocationName.
 
-    Bisa di-override dari luar:
-        getgenv().FishItConfig = { WEBHOOK_URL = "...", AFK_MINUTES = 10 }
+    CARA PAKAI:
+    1. Jalankan script. Menu muncul di kiri atas.
+    2. Tempel URL webhook Discord di kolom, tekan "Simpan".
+    3. Tekan "Tes" -> pesan tes harus masuk ke Discord.
+    4. Pengaturan tersimpan otomatis ke FishItWebhook.json (kalau executor support writefile),
+       jadi besok tinggal execute lagi tanpa isi ulang.
+
+    Tombol: "-" = minimize (notif tetap jalan), "X" = matikan semua.
+    Opsional: getgenv().FishItConfig = { AFK_MINUTES = 10, BOSS_NAMES = {"Charybdis"} }
 ]]
 
-local Players         = game:GetService("Players")
-local HttpService     = game:GetService("HttpService")
-local TextChatService = game:GetService("TextChatService")
-local LocalPlayer     = Players.LocalPlayer
+local Players          = game:GetService("Players")
+local HttpService      = game:GetService("HttpService")
+local TextChatService  = game:GetService("TextChatService")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer      = Players.LocalPlayer
+local IS_MOBILE        = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+
+------------------------------------------------------------
+-- SINGLE INSTANCE (execute ulang = matikan yang lama)
+------------------------------------------------------------
+local G = (getgenv and getgenv()) or _G
+if G.FishItWebhookStop then pcall(G.FishItWebhookStop) end
+
+local running = true
+local conns = {}
+local gui
+local function track(c) conns[#conns + 1] = c return c end
+G.FishItWebhookStop = function()
+    running = false
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    if gui then pcall(function() gui:Destroy() end) end
+end
 
 ------------------------------------------------------------
 -- CONFIG
 ------------------------------------------------------------
 local CFG = {
-    WEBHOOK_URL = "ISI_URL_DISCORD_WEBHOOK_DI_SINI",
-    BOT_UPDATE  = "BOT FISH UPDATE",
+    WEBHOOK_URL = "",
+    BOT_UPDATE  = "FISHY UPDATE",
     BOT_AFK     = "AFK NOTIFICATION",
-    BRAND       = "RYZEEDEV",
+    BRAND       = "FISHY TV",
     TZ_OFFSET   = 7 * 3600,            -- WIB
 
+    -- Toggle (bisa diubah dari menu)
+    ENABLE_AFK     = true,
+    ENABLE_ANOMALY = true,
+    ENABLE_BOSS    = true,
+    PET_COUNTS     = true,             -- false = pet yang mancing TIDAK dianggap player mancing
+    DEBUG          = false,            -- print status ke console
+
     -- AFK
-    AFK_MINUTES    = 10,               -- batas tidak mancing (menit)
-    AFK_REPEAT_MIN = 0,                -- 0 = notif sekali per periode idle; isi 30 dst buat ulang
-    WATCHLIST      = {},               -- kosong = semua player; isi {"username1","username2"} buat spesifik
-    FISHING_HOLD   = 45,               -- detik, FLAG_Fishing cuma true sesaat
+    AFK_MINUTES    = 10,
+    AFK_REPEAT_MIN = 0,                -- 0 = sekali per periode idle; isi 30 dst buat ulang
+    WATCHLIST      = {},               -- kosong = semua player; isi {"username1"} buat spesifik
+    FISHING_HOLD   = 45,
 
     -- Anomaly Tear
-    ANOMALY_KEYWORD  = "anomaly",      -- EDIT: potongan nama object tear di workspace
-    ANOMALY_COOLDOWN = 30,
-    NEAR_RADIUS      = 250,            -- stud, buat "Player Terdekat"
-    DEBUG_NEW_OBJECTS = false,         -- true = print object baru di workspace (buat cari nama tear)
+    ANOMALY_KEYWORD   = "anomaly",     -- EDIT: potongan nama object tear di workspace
+    ANOMALY_COOLDOWN  = 30,
+    NEAR_RADIUS       = 250,
+    DEBUG_NEW_OBJECTS = false,         -- true = print object baru di workspace (cari nama tear)
 
     -- Boss
-    BOSS_NAMES    = { "Charybdis" },   -- EDIT: tambah boss lain
-    BOSS_KEYWORDS = { "defeated", "slain", "killed", "kalah" }, -- EDIT sesuai teks game
-    BOSS_WATCH_GUI = true,             -- pantau teks GUI (toast/announcement) selain chat
+    BOSS_NAMES     = { "Charybdis" },
+    BOSS_KEYWORDS  = { "defeated", "slain", "killed", "kalah" },
+    BOSS_WATCH_GUI = true,
     BOSS_COOLDOWN  = 60,
-
-    -- Debug
-    TEST_ON_START = true,   -- kirim pesan tes ke Discord pas script jalan
-    DEBUG         = true,   -- print status ke console tiap 30 detik
-    PET_COUNTS    = true,   -- false = pet yang lagi mancing TIDAK dianggap player mancing
 }
-for k, v in pairs((getgenv and getgenv().FishItConfig) or {}) do CFG[k] = v end
+
+-- simpan/muat pengaturan menu
+local SAVE_FILE = "FishItWebhook.json"
+local SAVED = { "WEBHOOK_URL", "AFK_MINUTES", "ENABLE_AFK", "ENABLE_ANOMALY", "ENABLE_BOSS", "PET_COUNTS", "DEBUG" }
+
+local function saveSettings()
+    pcall(function()
+        if writefile then
+            local t = {}
+            for _, k in ipairs(SAVED) do t[k] = CFG[k] end
+            writefile(SAVE_FILE, HttpService:JSONEncode(t))
+        end
+    end)
+end
+
+pcall(function()
+    if isfile and readfile and isfile(SAVE_FILE) then
+        local t = HttpService:JSONDecode(readfile(SAVE_FILE))
+        for _, k in ipairs(SAVED) do
+            if t[k] ~= nil then CFG[k] = t[k] end
+        end
+    end
+end)
+
+for k, v in pairs(G.FishItConfig or {}) do CFG[k] = v end
 
 local ISLANDS = {
     { "kohana", Vector3.new(-644, 16, 627) }, { "kohana vulcano", Vector3.new(-512, 18, 155) },
@@ -65,10 +114,17 @@ local ISLANDS = {
 }
 
 ------------------------------------------------------------
--- UTIL + WEBHOOK (dengan antrean anti rate-limit)
+-- UTIL + WEBHOOK
 ------------------------------------------------------------
 local httpRequest = (syn and syn.request) or (http and http.request)
     or http_request or request or (fluxus and fluxus.request)
+
+local statusHook = nil
+local function setStatus(text, good)
+    if statusHook then statusHook(text, good) end
+end
+
+local function trim(s) return (tostring(s or ""):match("^%s*(.-)%s*$")) end
 
 local function titleCase(s)
     return (string.gsub(s, "(%a)([%w']*)", function(a, b) return string.upper(a) .. b end))
@@ -78,42 +134,55 @@ local function wibTime()
     return os.date("!%d/%m/%Y %H:%M:%S", os.time() + CFG.TZ_OFFSET) .. " WIB"
 end
 
-local function webhookReady()
-    if not httpRequest then warn("[FishIt] executor tidak support http request") return false end
-    if CFG.WEBHOOK_URL == "" or string.find(CFG.WEBHOOK_URL, "ISI_URL", 1, true) then
-        warn("[FishIt] WEBHOOK_URL belum diisi") return false
-    end
-    return true
+local function validUrl(u)
+    return type(u) == "string"
+        and u:match("^https://[%w%.]*discord%a*%.com/api/webhooks/%d+/[%w_%-]+") ~= nil
 end
 
+local function mask(u)
+    local id, tok = tostring(u):match("/webhooks/(%d+)/([%w_%-]+)")
+    if not id then return "(belum diisi)" end
+    return ".../webhooks/" .. id .. "/" .. tok:sub(1, 4) .. "****"
+end
+
+-- kirim 1 payload, return ok, info
+local function postNow(payload)
+    if not httpRequest then return false, "Executor tidak support http request" end
+    if not validUrl(CFG.WEBHOOK_URL) then return false, "URL webhook belum diisi / tidak valid" end
+    local ok, res = pcall(function()
+        return httpRequest({
+            Url = CFG.WEBHOOK_URL,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode(payload),
+        })
+    end)
+    if not ok then return false, tostring(res) end
+    local code = res and (res.StatusCode or res.status_code)
+    if code and code >= 200 and code < 300 then return true, code end
+    return false, "Discord nolak, status " .. tostring(code) .. " " .. tostring(res and res.Body or ""):sub(1, 80)
+end
+
+-- antrean anti rate-limit
 local queue = {}
 local function send(payload)
+    if not running then return end
     if #queue >= 40 then table.remove(queue, 1) end
     queue[#queue + 1] = payload
 end
 
 task.spawn(function()
-    while true do
+    while running do
         task.wait(1.2)
         local payload = table.remove(queue, 1)
-        if payload and webhookReady() then
-            local ok, res = pcall(function()
-                return httpRequest({
-                    Url = CFG.WEBHOOK_URL,
-                    Method = "POST",
-                    Headers = { ["Content-Type"] = "application/json" },
-                    Body = HttpService:JSONEncode(payload),
-                })
-            end)
-            if not ok then
-                warn("[FishIt] gagal kirim:", res)
+        if payload then
+            local ok, info = postNow(payload)
+            if ok then
+                setStatus("Terkirim (" .. tostring(info) .. ") " .. os.date("%H:%M:%S"), true)
+                if CFG.DEBUG then print("[FishIt] terkirim, status", info) end
             else
-                local code = res and (res.StatusCode or res.status_code)
-                if code and (code < 200 or code >= 300) then
-                    warn("[FishIt] Discord nolak, status", code, res.Body)
-                elseif CFG.DEBUG then
-                    print("[FishIt] terkirim, status", code)
-                end
+                setStatus(tostring(info), false)
+                warn("[FishIt]", info)
             end
         end
     end
@@ -146,7 +215,6 @@ local function islandFromCoords(pos)
     return name
 end
 
--- nama map persis seperti di game: ambil LocationName dari player terdekat
 local function mapNameAt(pos)
     local best, bestD = nil, math.huge
     for _, plr in ipairs(Players:GetPlayers()) do
@@ -203,7 +271,6 @@ local function sendAnomaly(o)
                 "**Koordinat:** `" .. coord .. "`",
                 "**Player Terdekat:** `" .. near .. "`",
             }, "\n"),
-            -- thumbnail = { url = "LINK_GAMBAR_TEAR" },
             footer = { text = "Detected: " .. wibTime() },
         }},
     })
@@ -221,20 +288,22 @@ local function ancestorHandled(o)
     return false
 end
 
-workspace.DescendantAdded:Connect(function(o)
+track(workspace.DescendantAdded:Connect(function(o)
+    if not running then return end
     if CFG.DEBUG_NEW_OBJECTS and (o:IsA("Model") or o:IsA("Folder"))
         and (o.Parent == workspace or (o.Parent and o.Parent.Parent == workspace))
         and not Players:GetPlayerFromCharacter(o) then
         print("[FishIt:new]", o.ClassName, o:GetFullName())
     end
 
+    if not CFG.ENABLE_ANOMALY then return end
     if not string.find(string.lower(o.Name), string.lower(CFG.ANOMALY_KEYWORD), 1, true) then return end
     if handled[o] or ancestorHandled(o) then return end
     if os.clock() - lastAnomaly < CFG.ANOMALY_COOLDOWN then return end
     handled[o] = true
     lastAnomaly = os.clock()
-    task.delay(1, function() pcall(sendAnomaly, o) end) -- tunggu object ke-load
-end)
+    task.delay(1, function() pcall(sendAnomaly, o) end)
+end))
 
 ------------------------------------------------------------
 -- 2) BOSS KALAH
@@ -252,6 +321,7 @@ local function sendBoss(boss)
 end
 
 local function checkBossText(text)
+    if not running or not CFG.ENABLE_BOSS then return end
     if type(text) ~= "string" or text == "" then return end
     local low = string.lower(text)
     local hit = false
@@ -265,34 +335,36 @@ local function checkBossText(text)
 end
 
 pcall(function()
-    TextChatService.MessageReceived:Connect(function(m) checkBossText(m.Text) end)
+    track(TextChatService.MessageReceived:Connect(function(m) checkBossText(m.Text) end))
 end)
 
 if CFG.BOSS_WATCH_GUI then
-    local function watch(l)
-        if not l:IsA("TextLabel") then return end
-        checkBossText(l.Text)
-        l:GetPropertyChangedSignal("Text"):Connect(function() checkBossText(l.Text) end)
-    end
-    local pg = LocalPlayer:WaitForChild("PlayerGui")
-    for _, d in ipairs(pg:GetDescendants()) do watch(d) end
-    pg.DescendantAdded:Connect(watch)
+    task.spawn(function()
+        local pg = LocalPlayer:WaitForChild("PlayerGui")
+        local function watchLabel(l)
+            if not l:IsA("TextLabel") then return end
+            checkBossText(l.Text)
+            l:GetPropertyChangedSignal("Text"):Connect(function() checkBossText(l.Text) end)
+        end
+        for _, d in ipairs(pg:GetDescendants()) do watchLabel(d) end
+        track(pg.DescendantAdded:Connect(watchLabel))
+    end)
 end
 
--- Kalau game pakai RemoteEvent buat boss, tinggal:
+-- Kalau game pakai RemoteEvent buat boss:
 -- game:GetService("ReplicatedStorage").<path>.OnClientEvent:Connect(function(name) sendBoss(name) end)
 
 ------------------------------------------------------------
--- 3) PLAYER AFK (sinyal dari scanner)
+-- 3) PLAYER AFK
 ------------------------------------------------------------
-local lastSignal   = {}  -- os.clock terakhir sinyal mancing aktif
-local lastFishUnix = {}  -- os.time terakhir mancing (buat timestamp Discord)
-local afkSent      = {}  -- os.time notif terakhir
+local lastSignal   = {}
+local lastFishUnix = {}
+local afkSent      = {}
 
-local watch = {}
-for _, n in ipairs(CFG.WATCHLIST) do watch[string.lower(n)] = true end
+local watchSet = {}
+for _, n in ipairs(CFG.WATCHLIST) do watchSet[string.lower(n)] = true end
 local function watched(plr)
-    return next(watch) == nil or watch[string.lower(plr.Name)] == true
+    return next(watchSet) == nil or watchSet[string.lower(plr.Name)] == true
 end
 
 local function isFishing(plr)
@@ -329,13 +401,13 @@ local function sendAFK(plr, minutes, lastTs)
 end
 
 task.spawn(function()
-    while true do
+    while running do
         for _, plr in ipairs(Players:GetPlayers()) do
             if watched(plr) then
-                lastFishUnix[plr] = lastFishUnix[plr] or os.time() -- baseline = pertama kali terlihat
+                lastFishUnix[plr] = lastFishUnix[plr] or os.time()
                 if isFishing(plr) then
                     afkSent[plr] = nil
-                else
+                elseif CFG.ENABLE_AFK then
                     local last = lastFishUnix[plr]
                     local idleMin = math.floor((os.time() - last) / 60)
                     if idleMin >= CFG.AFK_MINUTES then
@@ -344,7 +416,7 @@ task.spawn(function()
                             and (os.time() - sent) >= CFG.AFK_REPEAT_MIN * 60
                         if not sent or again then
                             afkSent[plr] = os.time()
-                            pcall(sendAFK, plr, idleMin, last)
+                            task.spawn(function() pcall(sendAFK, plr, idleMin, last) end)
                         end
                     end
                 end
@@ -354,20 +426,14 @@ task.spawn(function()
     end
 end)
 
-Players.PlayerRemoving:Connect(function(plr)
+track(Players.PlayerRemoving:Connect(function(plr)
     lastSignal[plr], lastFishUnix[plr], afkSent[plr] = nil, nil, nil
-end)
+end))
 
-print("[FishIt Webhook v2] aktif | support http:", httpRequest ~= nil, "| webhook valid:", webhookReady())
-
-if CFG.TEST_ON_START then
-    send({ username = CFG.BOT_UPDATE, content = "✅ Fish It webhook aktif (" .. wibTime() .. ")" })
-end
-
-if CFG.DEBUG then
-    task.spawn(function()
-        while true do
-            task.wait(30)
+task.spawn(function()
+    while running do
+        task.wait(30)
+        if CFG.DEBUG then
             for _, plr in ipairs(Players:GetPlayers()) do
                 if watched(plr) then
                     local idle = math.floor((os.time() - (lastFishUnix[plr] or os.time())) / 60)
@@ -376,5 +442,231 @@ if CFG.DEBUG then
                 end
             end
         end
-    end)
+    end
+end)
+
+------------------------------------------------------------
+-- MENU (GUI)
+------------------------------------------------------------
+local function mk(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
 end
+local function corner(o, r) Instance.new("UICorner", o).CornerRadius = UDim.new(0, r or 6) end
+
+local guiParent
+pcall(function() guiParent = (gethui and gethui()) or game:GetService("CoreGui") end)
+if not guiParent then guiParent = LocalPlayer:WaitForChild("PlayerGui") end
+
+local oldGui = guiParent:FindFirstChild("FishItWebhookMenu")
+if oldGui then oldGui:Destroy() end
+
+local WHITE = Color3.new(1, 1, 1)
+local BOX   = Color3.fromRGB(35, 35, 48)
+local ON    = Color3.fromRGB(50, 140, 80)
+local OFF   = Color3.fromRGB(110, 60, 60)
+
+gui = mk("ScreenGui", { Name = "FishItWebhookMenu", ResetOnSpawn = false }, guiParent)
+
+local fullSize = UDim2.new(0, IS_MOBILE and 300 or 320, 0, 280)
+local frame = mk("Frame", {
+    Size = fullSize, Position = UDim2.new(0, 10, 0, 10),
+    BackgroundColor3 = Color3.fromRGB(20, 20, 28), BackgroundTransparency = 0.1,
+    BorderSizePixel = 0, Active = true, Draggable = true,
+}, gui)
+corner(frame, 8)
+
+mk("TextLabel", {
+    Size = UDim2.new(1, -80, 0, 26), Position = UDim2.new(0, 10, 0, 4),
+    BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 14,
+    TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "Fish It Webhook",
+}, frame)
+
+local closeBtn = mk("TextButton", {
+    Size = UDim2.new(0, 24, 0, 24), Position = UDim2.new(1, -30, 0, 5),
+    BackgroundColor3 = Color3.fromRGB(180, 50, 50), Text = "X", TextColor3 = WHITE,
+    Font = Enum.Font.GothamBold, TextSize = 12,
+}, frame)
+corner(closeBtn)
+
+local minBtn = mk("TextButton", {
+    Size = UDim2.new(0, 24, 0, 24), Position = UDim2.new(1, -60, 0, 5),
+    BackgroundColor3 = Color3.fromRGB(90, 90, 105), Text = "-", TextColor3 = WHITE,
+    Font = Enum.Font.GothamBold, TextSize = 14,
+}, frame)
+corner(minBtn)
+
+local content = mk("ScrollingFrame", {
+    Size = UDim2.new(1, 0, 1, -34), Position = UDim2.new(0, 0, 0, 34),
+    BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
+    CanvasSize = UDim2.new(0, 0, 0, 232),
+}, frame)
+
+mk("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 16), Position = UDim2.new(0, 10, 0, 0),
+    BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextSize = 11,
+    TextColor3 = Color3.fromRGB(150, 220, 255), TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "Webhook URL Discord",
+}, content)
+
+local urlBox = mk("TextBox", {
+    Size = UDim2.new(1, -20, 0, 28), Position = UDim2.new(0, 10, 0, 18),
+    BackgroundColor3 = BOX, TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 11,
+    PlaceholderColor3 = Color3.fromRGB(140, 140, 150), ClearTextOnFocus = false,
+    TextXAlignment = Enum.TextXAlignment.Left, Text = "",
+    PlaceholderText = "Tempel URL webhook di sini",
+}, content)
+corner(urlBox)
+
+local saveBtn = mk("TextButton", {
+    Size = UDim2.new(0.5, -14, 0, 28), Position = UDim2.new(0, 10, 0, 52),
+    BackgroundColor3 = ON, Text = "Simpan", TextColor3 = WHITE,
+    Font = Enum.Font.GothamBold, TextSize = 12,
+}, content)
+corner(saveBtn)
+
+local testBtn = mk("TextButton", {
+    Size = UDim2.new(0.5, -14, 0, 28), Position = UDim2.new(0.5, 4, 0, 52),
+    BackgroundColor3 = Color3.fromRGB(70, 90, 160), Text = "Tes", TextColor3 = WHITE,
+    Font = Enum.Font.GothamBold, TextSize = 12,
+}, content)
+corner(testBtn)
+
+local statusLabel = mk("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 36), Position = UDim2.new(0, 10, 0, 86),
+    BackgroundColor3 = BOX, Font = Enum.Font.Gotham, TextSize = 11, TextWrapped = true,
+    TextColor3 = Color3.fromRGB(200, 200, 210), TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Center, Text = "",
+}, content)
+corner(statusLabel)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, statusLabel)
+
+statusHook = function(text, good)
+    statusLabel.Text = text
+    statusLabel.TextColor3 = good and Color3.fromRGB(120, 220, 140) or Color3.fromRGB(240, 120, 120)
+end
+
+local function refreshUrlUi()
+    if validUrl(CFG.WEBHOOK_URL) then
+        urlBox.PlaceholderText = "Tersimpan: " .. mask(CFG.WEBHOOK_URL)
+        statusLabel.Text = "Webhook tersimpan. Tekan Tes buat cek."
+        statusLabel.TextColor3 = Color3.fromRGB(150, 220, 255)
+    else
+        urlBox.PlaceholderText = "Tempel URL webhook di sini"
+        statusLabel.Text = "Belum ada webhook. Tempel URL lalu tekan Simpan."
+        statusLabel.TextColor3 = Color3.fromRGB(240, 190, 100)
+    end
+end
+refreshUrlUi()
+
+local function applyUrlFromBox()
+    local u = trim(urlBox.Text)
+    if u == "" then return true end
+    if not validUrl(u) then
+        setStatus("URL tidak valid. Harus berbentuk https://discord.com/api/webhooks/ID/TOKEN", false)
+        return false
+    end
+    CFG.WEBHOOK_URL = u
+    urlBox.Text = ""
+    saveSettings()
+    refreshUrlUi()
+    return true
+end
+
+saveBtn.MouseButton1Click:Connect(function()
+    if trim(urlBox.Text) == "" then
+        setStatus("Kolom URL kosong.", false)
+        return
+    end
+    if applyUrlFromBox() then setStatus("Tersimpan. Tekan Tes buat cek.", true) end
+end)
+
+local testing = false
+testBtn.MouseButton1Click:Connect(function()
+    if testing then return end
+    testing = true
+    task.spawn(function()
+        if applyUrlFromBox() then
+            setStatus("Mengirim tes...", true)
+            local ok, info = postNow({
+                username = CFG.BOT_UPDATE,
+                content = "Tes webhook Fish It berhasil (" .. wibTime() .. ")",
+            })
+            if ok then
+                setStatus("Tes berhasil (" .. tostring(info) .. "). Cek channel Discord kamu.", true)
+            else
+                setStatus(tostring(info), false)
+            end
+        end
+        testing = false
+    end)
+end)
+
+-- toggle
+local function makeToggle(x, y, label, key)
+    local b = mk("TextButton", {
+        Size = UDim2.new(0.5, -14, 0, 26),
+        Position = (x == 0) and UDim2.new(0, 10, 0, y) or UDim2.new(0.5, 4, 0, y),
+        TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 11,
+    }, content)
+    corner(b)
+    local function refresh()
+        b.Text = label .. ": " .. (CFG[key] and "ON" or "OFF")
+        b.BackgroundColor3 = CFG[key] and ON or OFF
+    end
+    b.MouseButton1Click:Connect(function()
+        CFG[key] = not CFG[key]
+        refresh()
+        saveSettings()
+    end)
+    refresh()
+end
+
+makeToggle(0, 130, "AFK", "ENABLE_AFK")
+makeToggle(1, 130, "Anomaly", "ENABLE_ANOMALY")
+makeToggle(0, 162, "Boss", "ENABLE_BOSS")
+makeToggle(1, 162, "Pet=mancing", "PET_COUNTS")
+makeToggle(0, 194, "Log console", "DEBUG")
+
+-- AFK menit
+local afkRow = mk("Frame", {
+    Size = UDim2.new(0.5, -14, 0, 26), Position = UDim2.new(0.5, 4, 0, 194),
+    BackgroundTransparency = 1,
+}, content)
+mk("TextLabel", {
+    Size = UDim2.new(0.62, 0, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.Gotham,
+    TextSize = 12, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "AFK (menit)",
+}, afkRow)
+local afkBox = mk("TextBox", {
+    Size = UDim2.new(0.38, 0, 1, 0), Position = UDim2.new(0.62, 0, 0, 0),
+    BackgroundColor3 = BOX, TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 12,
+    ClearTextOnFocus = false, Text = tostring(CFG.AFK_MINUTES),
+}, afkRow)
+corner(afkBox)
+afkBox.FocusLost:Connect(function()
+    local n = tonumber(afkBox.Text)
+    if n then
+        CFG.AFK_MINUTES = math.clamp(math.floor(n), 1, 600)
+        saveSettings()
+    end
+    afkBox.Text = tostring(CFG.AFK_MINUTES)
+end)
+
+-- minimize / close
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    content.Visible = not minimized
+    frame.Size = minimized and UDim2.new(0, 200, 0, 34) or fullSize
+    minBtn.Text = minimized and "+" or "-"
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+    G.FishItWebhookStop()
+end)
+
+print("[FishIt Webhook v3] aktif | support http:", httpRequest ~= nil, "| webhook valid:", validUrl(CFG.WEBHOOK_URL))
