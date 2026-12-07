@@ -41,9 +41,9 @@ end
 ------------------------------------------------------------
 local CFG = {
     WEBHOOK_URL = "",
-    BOT_UPDATE  = "FISHY UPDATE",
-    BOT_AFK     = "AFK NOTIFICATION",
-    BRAND       = "FISHY TV",
+    BOT_UPDATE  = "BOT KAKANG UPDATE",
+    BOT_AFK     = "BOT KAKANG AFK NOTIF",
+    BRAND       = "RYZEEDEV",
     TZ_OFFSET   = 7 * 3600,            -- WIB
 
     -- Toggle (bisa diubah dari menu)
