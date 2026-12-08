@@ -14,7 +14,8 @@
 
     Tombol: "-" = minimize (notif tetap jalan), "X" = matikan semua.
     Opsional: getgenv().FishItConfig = { AFK_MINUTES = 10, BOSS_NAMES = {"Charybdis"},
-              WEBHOOK_UPD = "...", WEBHOOK_AFK = "..." }
+              WEBHOOK_UPD = "...", WEBHOOK_AFK = "...",
+              LOGO_URL = "https://link-gambar-publik.png" }  -- logo di author + footer embed
 ]]
 
 local Players          = game:GetService("Players")
@@ -49,6 +50,7 @@ local CFG = {
     BOT_UPDATE  = "CORE IT UPD 😇",
     BOT_AFK     = "CORE IT AFK 😇",
     BRAND       = "RYZEEDEV",
+    LOGO_URL    = "",                  -- opsional: URL gambar publik (logo) buat author + footer embed
     TZ_OFFSET   = 7 * 3600,            -- WIB
 
     -- Toggle (bisa diubah dari menu)
@@ -61,6 +63,7 @@ local CFG = {
     -- AFK
     AFK_MINUTES    = 10,
     AFK_REPEAT_MIN = 0,                -- 0 = sekali per periode idle; isi 30 dst buat ulang
+    AFK_RED_MIN    = 30,               -- idle segini menit atau lebih -> embed AFK jadi merah
     WATCHLIST      = {},               -- kosong = semua player; isi {"username1"} buat spesifik
     FISHING_HOLD   = 45,
 
@@ -144,6 +147,36 @@ end
 
 local function wibTime()
     return os.date("!%d/%m/%Y %H:%M:%S", os.time() + CFG.TZ_OFFSET) .. " WIB"
+end
+
+-- helper tampilan embed
+local function isoNow()
+    return os.date("!%Y-%m-%dT%H:%M:%SZ")
+end
+
+local function serverInfo()
+    return ("%d/%d"):format(#Players:GetPlayers(), Players.MaxPlayers)
+end
+
+local function joinLink()
+    return ("[Klik untuk join server](https://www.roblox.com/games/start?placeId=%d&gameInstanceId=%s)")
+        :format(game.PlaceId, game.JobId)
+end
+
+local function hasLogo()
+    return type(CFG.LOGO_URL) == "string" and CFG.LOGO_URL ~= ""
+end
+
+local function authorBlock()
+    local a = { name = CFG.BRAND .. " • Fish It Tracker" }
+    if hasLogo() then a.icon_url = CFG.LOGO_URL end
+    return a
+end
+
+local function footerBlock(label)
+    local f = { text = label .. " • " .. wibTime() }
+    if hasLogo() then f.icon_url = CFG.LOGO_URL end
+    return f
 end
 
 local function validUrl(u)
@@ -276,18 +309,22 @@ local function sendAnomaly(o)
         coord = ("%.1f, %.1f, %.1f"):format(pos.X, pos.Y, pos.Z)
         map, near = mapNameAt(pos), nearbyPlayers(pos)
     end
+    if #near > 900 then near = near:sub(1, 900) .. "..." end
     send("UPD", {
         username = CFG.BOT_UPDATE,
         embeds = {{
-            title = "ANOMALY TEAR TERDETEKSI!",
+            author = authorBlock(),
+            title = "🌀 Anomaly Tear muncul!",
             color = 0x8A2BE2,
-            description = table.concat({
-                "**Event:** `Anomaly Tear`",
-                "**Map:** `" .. map .. "`",
-                "**Koordinat:** `" .. coord .. "`",
-                "**Player Terdekat:** `" .. near .. "`",
-            }, "\n"),
-            footer = { text = "Detected: " .. wibTime() },
+            fields = {
+                { name = "📍 Map",             value = "`" .. map .. "`",   inline = true },
+                { name = "👥 Server",          value = "`" .. serverInfo() .. "`", inline = true },
+                { name = "🧭 Koordinat",       value = "`" .. coord .. "`", inline = false },
+                { name = "🎣 Player Terdekat", value = "```" .. near .. "```", inline = false },
+                { name = "🔗 Join",            value = joinLink(),          inline = false },
+            },
+            footer = footerBlock("CORE IT UPD"),
+            timestamp = isoNow(),
         }},
     })
 end
@@ -333,6 +370,18 @@ local function sendBoss(boss)
         username = CFG.BOT_UPDATE,
         content = ("**KALAHKAN BOSS %s GUYS! LESGOOOO** @everyone"):format(string.upper(boss)),
         allowed_mentions = { parse = { "everyone" } },
+        embeds = {{
+            author = authorBlock(),
+            title = "🏆 Boss " .. boss .. " dikalahkan!",
+            color = 0xF1A60F,
+            fields = {
+                { name = "💀 Boss",   value = "`" .. boss .. "`",         inline = true },
+                { name = "👥 Server", value = "`" .. serverInfo() .. "`", inline = true },
+                { name = "🔗 Join",   value = joinLink(),                 inline = false },
+            },
+            footer = footerBlock("CORE IT UPD"),
+            timestamp = isoNow(),
+        }},
     })
 end
 
@@ -399,19 +448,20 @@ local function isFishing(plr)
 end
 
 local function sendAFK(plr, minutes, lastTs)
-    local embed = {
-        title = "Player AFK",
-        color = 0xF1C40F,
-        description = table.concat({
-            "> Notification by **" .. CFG.BRAND .. "**",
-            "",
-            "Username: `@" .. plr.Name .. "`",
-            "",
-            ("**Not fishing in the last %d minutes**"):format(minutes),
-            ("• Last Fishing Time: <t:%d:d>, <t:%d:T>"):format(lastTs, lastTs),
-        }, "\n"),
-    }
     local img = getBust(plr.UserId)
+    local author = { name = "@" .. plr.Name }
+    if img then author.icon_url = img end
+    local embed = {
+        author = author,
+        title = "💤 Player AFK",
+        color = minutes >= CFG.AFK_RED_MIN and 0xE74C3C or 0xF1C40F,
+        fields = {
+            { name = "⏱️ Idle",             value = ("`%d menit`"):format(minutes), inline = true },
+            { name = "🎣 Terakhir Mancing", value = ("<t:%d:R>"):format(lastTs),    inline = true },
+        },
+        footer = footerBlock("Notification by " .. CFG.BRAND),
+        timestamp = isoNow(),
+    }
     if img then embed.thumbnail = { url = img } end
     send("AFK", { username = CFG.BOT_AFK, embeds = { embed } })
 end
