@@ -47,8 +47,8 @@ end
 local CFG = {
     WEBHOOK_UPD = "",                  -- server notif Anomaly + Boss
     WEBHOOK_AFK = "",                  -- server notif AFK
-    BOT_UPDATE  = "CORE IT UPD 😇",
-    BOT_AFK     = "CORE IT AFK 😇",
+    BOT_UPDATE  = "CORE IT UPD ",
+    BOT_AFK     = "CORE IT AFK ",
     BRAND       = "RYZEEDEV",
     LOGO_URL    = "",                  -- opsional: URL gambar publik (logo) buat author + footer embed
     TZ_OFFSET   = 7 * 3600,            -- WIB
@@ -68,7 +68,9 @@ local CFG = {
     FISHING_HOLD   = 45,
 
     -- Anomaly Tear
-    ANOMALY_KEYWORD   = "anomaly",     -- EDIT: potongan nama object tear di workspace
+    ANOMALY_KEYWORD   = "anomaly",     -- potongan nama object tear di workspace (boleh string atau tabel: {"anomaly","tear"})
+    ANOMALY_WATCH_TEXT     = true,     -- deteksi juga lewat teks pengumuman (chat/GUI), tetap jalan walau object tear tidak ke-load
+    ANOMALY_TEXT_KEYWORDS  = { "anomaly" },
     ANOMALY_COOLDOWN  = 30,
     NEAR_RADIUS       = 250,
     DEBUG_NEW_OBJECTS = false,         -- true = print object baru di workspace (cari nama tear)
@@ -303,7 +305,7 @@ local function posOf(o)
 end
 
 local function sendAnomaly(o)
-    local pos = posOf(o)
+    local pos = o and posOf(o)
     local coord, map, near = "?", "?", "-"
     if pos then
         coord = ("%.1f, %.1f, %.1f"):format(pos.X, pos.Y, pos.Z)
@@ -331,6 +333,39 @@ end
 
 local handled = setmetatable({}, { __mode = "k" })
 local lastAnomaly = -math.huge
+local recentObj, recentObjAt = nil, -math.huge
+
+local function kwList(v)
+    if type(v) == "string" then return { string.lower(v) } end
+    local t = {}
+    for _, x in ipairs(v or {}) do t[#t + 1] = string.lower(tostring(x)) end
+    return t
+end
+
+local function nameMatches(name)
+    local low = string.lower(name)
+    for _, kw in ipairs(kwList(CFG.ANOMALY_KEYWORD)) do
+        if kw ~= "" and string.find(low, kw, 1, true) then return true end
+    end
+    return false
+end
+
+local function triggerAnomaly()
+    if os.clock() - lastAnomaly < CFG.ANOMALY_COOLDOWN then
+        if CFG.DEBUG then print("[FishIt:anomaly] dilewati (cooldown)") end
+        return
+    end
+    lastAnomaly = os.clock()
+    task.delay(2, function() -- tunggu 2 detik biar object tear sempat ke-load (buat koordinat)
+        if not running then return end
+        local obj = (recentObj and recentObj.Parent and os.clock() - recentObjAt < 20) and recentObj or nil
+        local ok, err = pcall(sendAnomaly, obj)
+        if not ok then
+            warn("[FishIt] error kirim anomaly:", err)
+            setStatus("UPD", "Error anomaly: " .. tostring(err), false)
+        end
+    end)
+end
 
 local function ancestorHandled(o)
     local p = o.Parent
@@ -350,12 +385,12 @@ track(workspace.DescendantAdded:Connect(function(o)
     end
 
     if not CFG.ENABLE_ANOMALY then return end
-    if not string.find(string.lower(o.Name), string.lower(CFG.ANOMALY_KEYWORD), 1, true) then return end
+    if not nameMatches(o.Name) then return end
     if handled[o] or ancestorHandled(o) then return end
-    if os.clock() - lastAnomaly < CFG.ANOMALY_COOLDOWN then return end
     handled[o] = true
-    lastAnomaly = os.clock()
-    task.delay(1, function() pcall(sendAnomaly, o) end)
+    recentObj, recentObjAt = o, os.clock()
+    if CFG.DEBUG then print("[FishIt:anomaly] object cocok:", o:GetFullName()) end
+    triggerAnomaly()
 end))
 
 ------------------------------------------------------------
@@ -399,20 +434,42 @@ local function checkBossText(text)
     end
 end
 
+local startClock = os.clock()
+local function checkAnomalyText(text)
+    if not running or not CFG.ENABLE_ANOMALY or not CFG.ANOMALY_WATCH_TEXT then return end
+    if os.clock() - startClock < 5 then return end -- abaikan teks yang sudah ada pas script baru jalan
+    if type(text) ~= "string" or text == "" then return end
+    local low = string.lower(text)
+    for _, kw in ipairs(kwList(CFG.ANOMALY_TEXT_KEYWORDS)) do
+        if kw ~= "" and string.find(low, kw, 1, true) then
+            if CFG.DEBUG then print("[FishIt:anomaly] teks cocok:", text) end
+            triggerAnomaly()
+            return
+        end
+    end
+end
+
 pcall(function()
-    track(TextChatService.MessageReceived:Connect(function(m) checkBossText(m.Text) end))
+    track(TextChatService.MessageReceived:Connect(function(m)
+        checkBossText(m.Text)
+        checkAnomalyText(m.Text)
+    end))
 end)
 
 if CFG.BOSS_WATCH_GUI then
     task.spawn(function()
         local pg = LocalPlayer:WaitForChild("PlayerGui")
-        local function watchLabel(l)
+        local function watchLabel(l, initial)
             if not l:IsA("TextLabel") then return end
             checkBossText(l.Text)
-            l:GetPropertyChangedSignal("Text"):Connect(function() checkBossText(l.Text) end)
+            if not initial then checkAnomalyText(l.Text) end
+            l:GetPropertyChangedSignal("Text"):Connect(function()
+                checkBossText(l.Text)
+                checkAnomalyText(l.Text)
+            end)
         end
-        for _, d in ipairs(pg:GetDescendants()) do watchLabel(d) end
-        track(pg.DescendantAdded:Connect(watchLabel))
+        for _, d in ipairs(pg:GetDescendants()) do watchLabel(d, true) end
+        track(pg.DescendantAdded:Connect(function(d) watchLabel(d) end))
     end)
 end
 
