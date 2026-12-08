@@ -1,16 +1,20 @@
 --[[
-    Fish It - Webhook Notifier v3 (dengan menu)
-    Notif: Anomaly Tear, Boss Kalah (@everyone), Player AFK
+    Fish It - Webhook Notifier v4 (2 webhook terpisah)
+    CORE IT UPD -> Anomaly Tear + Boss Kalah (@everyone)  -> Webhook UPD
+    CORE IT AFK -> Player AFK                              -> Webhook AFK
 
     CARA PAKAI:
     1. Jalankan script. Menu muncul di kiri atas.
-    2. Tempel URL webhook Discord di kolom, tekan "Simpan".
-    3. Tekan "Tes" -> pesan tes harus masuk ke Discord.
+    2. Isi URL webhook UPD dan URL webhook AFK (server Discord boleh beda),
+       tekan "Simpan" di masing-masing kolom.
+    3. Tekan "Tes" di tiap kolom -> pesan tes harus masuk ke server yang sesuai.
     4. Pengaturan tersimpan otomatis ke FishItWebhook.json (kalau executor support writefile),
        jadi besok tinggal execute lagi tanpa isi ulang.
+       (URL lama dari v3 otomatis dipindah ke kolom UPD.)
 
     Tombol: "-" = minimize (notif tetap jalan), "X" = matikan semua.
-    Opsional: getgenv().FishItConfig = { AFK_MINUTES = 10, BOSS_NAMES = {"Charybdis"} }
+    Opsional: getgenv().FishItConfig = { AFK_MINUTES = 10, BOSS_NAMES = {"Charybdis"},
+              WEBHOOK_UPD = "...", WEBHOOK_AFK = "..." }
 ]]
 
 local Players          = game:GetService("Players")
@@ -40,9 +44,10 @@ end
 -- CONFIG
 ------------------------------------------------------------
 local CFG = {
-    WEBHOOK_URL = "",
-    BOT_UPDATE  = "BOT KAKANG UPDATE",
-    BOT_AFK     = "BOT KAKANG AFK NOTIF",
+    WEBHOOK_UPD = "",                  -- server notif Anomaly + Boss
+    WEBHOOK_AFK = "",                  -- server notif AFK
+    BOT_UPDATE  = "CORE IT UPD 😇",
+    BOT_AFK     = "CORE IT AFK 😇",
     BRAND       = "RYZEEDEV",
     TZ_OFFSET   = 7 * 3600,            -- WIB
 
@@ -74,7 +79,7 @@ local CFG = {
 
 -- simpan/muat pengaturan menu
 local SAVE_FILE = "FishItWebhook.json"
-local SAVED = { "WEBHOOK_URL", "AFK_MINUTES", "ENABLE_AFK", "ENABLE_ANOMALY", "ENABLE_BOSS", "PET_COUNTS", "DEBUG" }
+local SAVED = { "WEBHOOK_UPD", "WEBHOOK_AFK", "AFK_MINUTES", "ENABLE_AFK", "ENABLE_ANOMALY", "ENABLE_BOSS", "PET_COUNTS", "DEBUG" }
 
 local function saveSettings()
     pcall(function()
@@ -91,6 +96,10 @@ pcall(function()
         local t = HttpService:JSONDecode(readfile(SAVE_FILE))
         for _, k in ipairs(SAVED) do
             if t[k] ~= nil then CFG[k] = t[k] end
+        end
+        -- migrasi dari v3 (cuma 1 URL) -> pindah ke UPD
+        if t.WEBHOOK_URL and (t.WEBHOOK_UPD == nil or t.WEBHOOK_UPD == "") then
+            CFG.WEBHOOK_UPD = t.WEBHOOK_URL
         end
     end
 end)
@@ -119,9 +128,12 @@ local ISLANDS = {
 local httpRequest = (syn and syn.request) or (http and http.request)
     or http_request or request or (fluxus and fluxus.request)
 
-local statusHook = nil
-local function setStatus(text, good)
-    if statusHook then statusHook(text, good) end
+-- kind: "UPD" atau "AFK"
+local KEYS = { UPD = "WEBHOOK_UPD", AFK = "WEBHOOK_AFK" }
+local statusHooks = {}
+local function setStatus(kind, text, good)
+    local h = statusHooks[kind]
+    if h then h(text, good) end
 end
 
 local function trim(s) return (tostring(s or ""):match("^%s*(.-)%s*$")) end
@@ -145,13 +157,14 @@ local function mask(u)
     return ".../webhooks/" .. id .. "/" .. tok:sub(1, 4) .. "****"
 end
 
--- kirim 1 payload, return ok, info
-local function postNow(payload)
+-- kirim 1 payload ke webhook jenis `kind`, return ok, info
+local function postNow(kind, payload)
+    local url = CFG[KEYS[kind]]
     if not httpRequest then return false, "Executor tidak support http request" end
-    if not validUrl(CFG.WEBHOOK_URL) then return false, "URL webhook belum diisi / tidak valid" end
+    if not validUrl(url) then return false, "URL webhook " .. kind .. " belum diisi / tidak valid" end
     local ok, res = pcall(function()
         return httpRequest({
-            Url = CFG.WEBHOOK_URL,
+            Url = url,
             Method = "POST",
             Headers = { ["Content-Type"] = "application/json" },
             Body = HttpService:JSONEncode(payload),
@@ -163,30 +176,33 @@ local function postNow(payload)
     return false, "Discord nolak, status " .. tostring(code) .. " " .. tostring(res and res.Body or ""):sub(1, 80)
 end
 
--- antrean anti rate-limit
-local queue = {}
-local function send(payload)
+-- antrean anti rate-limit (tiap webhook punya antrean sendiri)
+local queues = { UPD = {}, AFK = {} }
+local function send(kind, payload)
     if not running then return end
-    if #queue >= 40 then table.remove(queue, 1) end
-    queue[#queue + 1] = payload
+    local q = queues[kind]
+    if #q >= 40 then table.remove(q, 1) end
+    q[#q + 1] = payload
 end
 
-task.spawn(function()
-    while running do
-        task.wait(1.2)
-        local payload = table.remove(queue, 1)
-        if payload then
-            local ok, info = postNow(payload)
-            if ok then
-                setStatus("Terkirim (" .. tostring(info) .. ") " .. os.date("%H:%M:%S"), true)
-                if CFG.DEBUG then print("[FishIt] terkirim, status", info) end
-            else
-                setStatus(tostring(info), false)
-                warn("[FishIt]", info)
+for kind in pairs(queues) do
+    task.spawn(function()
+        while running do
+            task.wait(1.2)
+            local payload = table.remove(queues[kind], 1)
+            if payload then
+                local ok, info = postNow(kind, payload)
+                if ok then
+                    setStatus(kind, "Terkirim (" .. tostring(info) .. ") " .. os.date("%H:%M:%S"), true)
+                    if CFG.DEBUG then print("[FishIt]", kind, "terkirim, status", info) end
+                else
+                    setStatus(kind, tostring(info), false)
+                    warn("[FishIt]", kind, info)
+                end
             end
         end
-    end
-end)
+    end)
+end
 
 local function getBust(userId)
     if not httpRequest then return nil end
@@ -241,7 +257,7 @@ local function nearbyPlayers(pos)
 end
 
 ------------------------------------------------------------
--- 1) ANOMALY TEAR
+-- 1) ANOMALY TEAR  -> webhook UPD
 ------------------------------------------------------------
 local function posOf(o)
     if o:IsA("BasePart") then return o.Position end
@@ -260,7 +276,7 @@ local function sendAnomaly(o)
         coord = ("%.1f, %.1f, %.1f"):format(pos.X, pos.Y, pos.Z)
         map, near = mapNameAt(pos), nearbyPlayers(pos)
     end
-    send({
+    send("UPD", {
         username = CFG.BOT_UPDATE,
         embeds = {{
             title = "ANOMALY TEAR TERDETEKSI!",
@@ -306,14 +322,14 @@ track(workspace.DescendantAdded:Connect(function(o)
 end))
 
 ------------------------------------------------------------
--- 2) BOSS KALAH
+-- 2) BOSS KALAH  -> webhook UPD
 ------------------------------------------------------------
 local lastBoss = {}
 
 local function sendBoss(boss)
     if os.clock() - (lastBoss[boss] or -math.huge) < CFG.BOSS_COOLDOWN then return end
     lastBoss[boss] = os.clock()
-    send({
+    send("UPD", {
         username = CFG.BOT_UPDATE,
         content = ("**KALAHKAN BOSS %s GUYS! LESGOOOO** @everyone"):format(string.upper(boss)),
         allowed_mentions = { parse = { "everyone" } },
@@ -355,7 +371,7 @@ end
 -- game:GetService("ReplicatedStorage").<path>.OnClientEvent:Connect(function(name) sendBoss(name) end)
 
 ------------------------------------------------------------
--- 3) PLAYER AFK
+-- 3) PLAYER AFK  -> webhook AFK
 ------------------------------------------------------------
 local lastSignal   = {}
 local lastFishUnix = {}
@@ -397,7 +413,7 @@ local function sendAFK(plr, minutes, lastTs)
     }
     local img = getBust(plr.UserId)
     if img then embed.thumbnail = { url = img } end
-    send({ username = CFG.BOT_AFK, embeds = { embed } })
+    send("AFK", { username = CFG.BOT_AFK, embeds = { embed } })
 end
 
 task.spawn(function()
@@ -467,10 +483,11 @@ local WHITE = Color3.new(1, 1, 1)
 local BOX   = Color3.fromRGB(35, 35, 48)
 local ON    = Color3.fromRGB(50, 140, 80)
 local OFF   = Color3.fromRGB(110, 60, 60)
+local CYAN  = Color3.fromRGB(150, 220, 255)
 
 gui = mk("ScreenGui", { Name = "FishItWebhookMenu", ResetOnSpawn = false }, guiParent)
 
-local fullSize = UDim2.new(0, IS_MOBILE and 300 or 320, 0, 280)
+local fullSize = UDim2.new(0, IS_MOBILE and 300 or 330, 0, IS_MOBILE and 300 or 360)
 local frame = mk("Frame", {
     Size = fullSize, Position = UDim2.new(0, 10, 0, 10),
     BackgroundColor3 = Color3.fromRGB(20, 20, 28), BackgroundTransparency = 0.1,
@@ -502,108 +519,116 @@ corner(minBtn)
 local content = mk("ScrollingFrame", {
     Size = UDim2.new(1, 0, 1, -34), Position = UDim2.new(0, 0, 0, 34),
     BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
-    CanvasSize = UDim2.new(0, 0, 0, 232),
+    CanvasSize = UDim2.new(0, 0, 0, 350),
 }, frame)
 
-mk("TextLabel", {
-    Size = UDim2.new(1, -20, 0, 16), Position = UDim2.new(0, 10, 0, 0),
-    BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextSize = 11,
-    TextColor3 = Color3.fromRGB(150, 220, 255), TextXAlignment = Enum.TextXAlignment.Left,
-    Text = "Webhook URL Discord",
-}, content)
+-- bagian webhook: label + kolom URL + Simpan/Tes + status
+local function makeHookSection(y, kind, title, botKey)
+    local key = KEYS[kind]
 
-local urlBox = mk("TextBox", {
-    Size = UDim2.new(1, -20, 0, 28), Position = UDim2.new(0, 10, 0, 18),
-    BackgroundColor3 = BOX, TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 11,
-    PlaceholderColor3 = Color3.fromRGB(140, 140, 150), ClearTextOnFocus = false,
-    TextXAlignment = Enum.TextXAlignment.Left, Text = "",
-    PlaceholderText = "Tempel URL webhook di sini",
-}, content)
-corner(urlBox)
+    mk("TextLabel", {
+        Size = UDim2.new(1, -20, 0, 16), Position = UDim2.new(0, 10, 0, y),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 11,
+        TextColor3 = CYAN, TextXAlignment = Enum.TextXAlignment.Left,
+        Text = title,
+    }, content)
 
-local saveBtn = mk("TextButton", {
-    Size = UDim2.new(0.5, -14, 0, 28), Position = UDim2.new(0, 10, 0, 52),
-    BackgroundColor3 = ON, Text = "Simpan", TextColor3 = WHITE,
-    Font = Enum.Font.GothamBold, TextSize = 12,
-}, content)
-corner(saveBtn)
+    local urlBox = mk("TextBox", {
+        Size = UDim2.new(1, -20, 0, 26), Position = UDim2.new(0, 10, 0, y + 18),
+        BackgroundColor3 = BOX, TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 11,
+        PlaceholderColor3 = Color3.fromRGB(140, 140, 150), ClearTextOnFocus = false,
+        TextXAlignment = Enum.TextXAlignment.Left, Text = "",
+        PlaceholderText = "Tempel URL webhook di sini",
+    }, content)
+    corner(urlBox)
 
-local testBtn = mk("TextButton", {
-    Size = UDim2.new(0.5, -14, 0, 28), Position = UDim2.new(0.5, 4, 0, 52),
-    BackgroundColor3 = Color3.fromRGB(70, 90, 160), Text = "Tes", TextColor3 = WHITE,
-    Font = Enum.Font.GothamBold, TextSize = 12,
-}, content)
-corner(testBtn)
+    local saveBtn = mk("TextButton", {
+        Size = UDim2.new(0.5, -14, 0, 26), Position = UDim2.new(0, 10, 0, y + 48),
+        BackgroundColor3 = ON, Text = "Simpan", TextColor3 = WHITE,
+        Font = Enum.Font.GothamBold, TextSize = 12,
+    }, content)
+    corner(saveBtn)
 
-local statusLabel = mk("TextLabel", {
-    Size = UDim2.new(1, -20, 0, 36), Position = UDim2.new(0, 10, 0, 86),
-    BackgroundColor3 = BOX, Font = Enum.Font.Gotham, TextSize = 11, TextWrapped = true,
-    TextColor3 = Color3.fromRGB(200, 200, 210), TextXAlignment = Enum.TextXAlignment.Left,
-    TextYAlignment = Enum.TextYAlignment.Center, Text = "",
-}, content)
-corner(statusLabel)
-mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, statusLabel)
+    local testBtn = mk("TextButton", {
+        Size = UDim2.new(0.5, -14, 0, 26), Position = UDim2.new(0.5, 4, 0, y + 48),
+        BackgroundColor3 = Color3.fromRGB(70, 90, 160), Text = "Tes", TextColor3 = WHITE,
+        Font = Enum.Font.GothamBold, TextSize = 12,
+    }, content)
+    corner(testBtn)
 
-statusHook = function(text, good)
-    statusLabel.Text = text
-    statusLabel.TextColor3 = good and Color3.fromRGB(120, 220, 140) or Color3.fromRGB(240, 120, 120)
-end
+    local statusLabel = mk("TextLabel", {
+        Size = UDim2.new(1, -20, 0, 30), Position = UDim2.new(0, 10, 0, y + 78),
+        BackgroundColor3 = BOX, Font = Enum.Font.Gotham, TextSize = 10, TextWrapped = true,
+        TextColor3 = Color3.fromRGB(200, 200, 210), TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center, Text = "",
+    }, content)
+    corner(statusLabel)
+    mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, statusLabel)
 
-local function refreshUrlUi()
-    if validUrl(CFG.WEBHOOK_URL) then
-        urlBox.PlaceholderText = "Tersimpan: " .. mask(CFG.WEBHOOK_URL)
-        statusLabel.Text = "Webhook tersimpan. Tekan Tes buat cek."
-        statusLabel.TextColor3 = Color3.fromRGB(150, 220, 255)
-    else
-        urlBox.PlaceholderText = "Tempel URL webhook di sini"
-        statusLabel.Text = "Belum ada webhook. Tempel URL lalu tekan Simpan."
-        statusLabel.TextColor3 = Color3.fromRGB(240, 190, 100)
+    statusHooks[kind] = function(text, good)
+        statusLabel.Text = text
+        statusLabel.TextColor3 = good and Color3.fromRGB(120, 220, 140) or Color3.fromRGB(240, 120, 120)
     end
-end
-refreshUrlUi()
 
-local function applyUrlFromBox()
-    local u = trim(urlBox.Text)
-    if u == "" then return true end
-    if not validUrl(u) then
-        setStatus("URL tidak valid. Harus berbentuk https://discord.com/api/webhooks/ID/TOKEN", false)
-        return false
-    end
-    CFG.WEBHOOK_URL = u
-    urlBox.Text = ""
-    saveSettings()
-    refreshUrlUi()
-    return true
-end
-
-saveBtn.MouseButton1Click:Connect(function()
-    if trim(urlBox.Text) == "" then
-        setStatus("Kolom URL kosong.", false)
-        return
-    end
-    if applyUrlFromBox() then setStatus("Tersimpan. Tekan Tes buat cek.", true) end
-end)
-
-local testing = false
-testBtn.MouseButton1Click:Connect(function()
-    if testing then return end
-    testing = true
-    task.spawn(function()
-        if applyUrlFromBox() then
-            setStatus("Mengirim tes...", true)
-            local ok, info = postNow({
-                username = CFG.BOT_UPDATE,
-                content = "Tes webhook Fish It berhasil (" .. wibTime() .. ")",
-            })
-            if ok then
-                setStatus("Tes berhasil (" .. tostring(info) .. "). Cek channel Discord kamu.", true)
-            else
-                setStatus(tostring(info), false)
-            end
+    local function refreshUi()
+        if validUrl(CFG[key]) then
+            urlBox.PlaceholderText = "Tersimpan: " .. mask(CFG[key])
+            statusLabel.Text = "Webhook " .. kind .. " tersimpan. Tekan Tes buat cek."
+            statusLabel.TextColor3 = CYAN
+        else
+            urlBox.PlaceholderText = "Tempel URL webhook di sini"
+            statusLabel.Text = "Belum ada webhook " .. kind .. ". Tempel URL lalu tekan Simpan."
+            statusLabel.TextColor3 = Color3.fromRGB(240, 190, 100)
         end
-        testing = false
+    end
+    refreshUi()
+
+    local function applyUrlFromBox()
+        local u = trim(urlBox.Text)
+        if u == "" then return true end
+        if not validUrl(u) then
+            setStatus(kind, "URL tidak valid. Harus berbentuk https://discord.com/api/webhooks/ID/TOKEN", false)
+            return false
+        end
+        CFG[key] = u
+        urlBox.Text = ""
+        saveSettings()
+        refreshUi()
+        return true
+    end
+
+    saveBtn.MouseButton1Click:Connect(function()
+        if trim(urlBox.Text) == "" then
+            setStatus(kind, "Kolom URL kosong.", false)
+            return
+        end
+        if applyUrlFromBox() then setStatus(kind, "Tersimpan. Tekan Tes buat cek.", true) end
     end)
-end)
+
+    local testing = false
+    testBtn.MouseButton1Click:Connect(function()
+        if testing then return end
+        testing = true
+        task.spawn(function()
+            if applyUrlFromBox() then
+                setStatus(kind, "Mengirim tes...", true)
+                local ok, info = postNow(kind, {
+                    username = CFG[botKey],
+                    content = "Tes webhook " .. kind .. " Fish It berhasil (" .. wibTime() .. ")",
+                })
+                if ok then
+                    setStatus(kind, "Tes berhasil (" .. tostring(info) .. "). Cek channel Discord-nya.", true)
+                else
+                    setStatus(kind, tostring(info), false)
+                end
+            end
+            testing = false
+        end)
+    end)
+end
+
+makeHookSection(0,   "UPD", "Webhook CORE IT UPD (Anomaly + Boss)", "BOT_UPDATE")
+makeHookSection(116, "AFK", "Webhook CORE IT AFK (Player AFK)",     "BOT_AFK")
 
 -- toggle
 local function makeToggle(x, y, label, key)
@@ -625,15 +650,15 @@ local function makeToggle(x, y, label, key)
     refresh()
 end
 
-makeToggle(0, 130, "AFK", "ENABLE_AFK")
-makeToggle(1, 130, "Anomaly", "ENABLE_ANOMALY")
-makeToggle(0, 162, "Boss", "ENABLE_BOSS")
-makeToggle(1, 162, "Pet=mancing", "PET_COUNTS")
-makeToggle(0, 194, "Log console", "DEBUG")
+makeToggle(0, 238, "AFK", "ENABLE_AFK")
+makeToggle(1, 238, "Anomaly", "ENABLE_ANOMALY")
+makeToggle(0, 270, "Boss", "ENABLE_BOSS")
+makeToggle(1, 270, "Pet=mancing", "PET_COUNTS")
+makeToggle(0, 302, "Log console", "DEBUG")
 
 -- AFK menit
 local afkRow = mk("Frame", {
-    Size = UDim2.new(0.5, -14, 0, 26), Position = UDim2.new(0.5, 4, 0, 194),
+    Size = UDim2.new(0.5, -14, 0, 26), Position = UDim2.new(0.5, 4, 0, 302),
     BackgroundTransparency = 1,
 }, content)
 mk("TextLabel", {
@@ -669,4 +694,5 @@ closeBtn.MouseButton1Click:Connect(function()
     G.FishItWebhookStop()
 end)
 
-print("[FishIt Webhook v3] aktif | support http:", httpRequest ~= nil, "| webhook valid:", validUrl(CFG.WEBHOOK_URL))
+print("[FishIt Webhook v4] aktif | support http:", httpRequest ~= nil,
+    "| UPD valid:", validUrl(CFG.WEBHOOK_UPD), "| AFK valid:", validUrl(CFG.WEBHOOK_AFK))
