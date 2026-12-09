@@ -47,8 +47,8 @@ end
 local CFG = {
     WEBHOOK_UPD = "",                  -- server notif Anomaly + Boss
     WEBHOOK_AFK = "",                  -- server notif AFK
-    BOT_UPDATE  = "CORE IT UPD ",
-    BOT_AFK     = "CORE IT AFK ",
+    BOT_UPDATE  = "CORE IT UPD",
+    BOT_AFK     = "CORE IT AFK",
     BRAND       = "RYZEEDEV",
     LOGO_URL    = "",                  -- opsional: URL gambar publik (logo) buat author + footer embed
     TZ_OFFSET   = 7 * 3600,            -- WIB
@@ -71,6 +71,8 @@ local CFG = {
     ANOMALY_KEYWORD   = "anomaly",     -- potongan nama object tear di workspace (boleh string atau tabel: {"anomaly","tear"})
     ANOMALY_WATCH_TEXT     = true,     -- deteksi juga lewat teks pengumuman (chat/GUI), tetap jalan walau object tear tidak ke-load
     ANOMALY_TEXT_KEYWORDS  = { "anomaly" },
+    ANOMALY_OBJECT_TRIGGER = false,    -- true = object "anomaly" di workspace ikut memicu notif (rawan salah: dekorasi map ikut kena). Default false: object cuma buat ambil koordinat
+    ANOMALY_POLL_SEC       = 2,        -- seberapa sering cek pengumuman di layar (detik)
     ANOMALY_COOLDOWN  = 30,
     NEAR_RADIUS       = 250,
     DEBUG_NEW_OBJECTS = false,         -- true = print object baru di workspace (cari nama tear)
@@ -306,25 +308,33 @@ end
 
 local function sendAnomaly(o)
     local pos = o and posOf(o)
-    local coord, map, near = "?", "?", "-"
+    local fields, description
     if pos then
-        coord = ("%.1f, %.1f, %.1f"):format(pos.X, pos.Y, pos.Z)
-        map, near = mapNameAt(pos), nearbyPlayers(pos)
+        local coord = ("%.1f, %.1f, %.1f"):format(pos.X, pos.Y, pos.Z)
+        local map, near = mapNameAt(pos), nearbyPlayers(pos)
+        if #near > 900 then near = near:sub(1, 900) .. "..." end
+        fields = {
+            { name = "📍 Map",             value = "`" .. map .. "`",   inline = true },
+            { name = "👥 Server",          value = "`" .. serverInfo() .. "`", inline = true },
+            { name = "🧭 Koordinat",       value = "`" .. coord .. "`", inline = false },
+            { name = "🎣 Player Terdekat", value = "```" .. near .. "```", inline = false },
+            { name = "🔗 Join",            value = joinLink(),          inline = false },
+        }
+    else
+        description = "Pengumuman game: Anomaly Tear terbuka di suatu tempat di dunia.\nLokasi belum bisa dideteksi (tear di luar jangkauan pemantau)."
+        fields = {
+            { name = "👥 Server", value = "`" .. serverInfo() .. "`", inline = true },
+            { name = "🔗 Join",   value = joinLink(),                 inline = true },
+        }
     end
-    if #near > 900 then near = near:sub(1, 900) .. "..." end
     send("UPD", {
         username = CFG.BOT_UPDATE,
         embeds = {{
             author = authorBlock(),
             title = "🌀 Anomaly Tear muncul!",
             color = 0x8A2BE2,
-            fields = {
-                { name = "📍 Map",             value = "`" .. map .. "`",   inline = true },
-                { name = "👥 Server",          value = "`" .. serverInfo() .. "`", inline = true },
-                { name = "🧭 Koordinat",       value = "`" .. coord .. "`", inline = false },
-                { name = "🎣 Player Terdekat", value = "```" .. near .. "```", inline = false },
-                { name = "🔗 Join",            value = joinLink(),          inline = false },
-            },
+            description = description,
+            fields = fields,
             footer = footerBlock("CORE IT UPD"),
             timestamp = isoNow(),
         }},
@@ -333,7 +343,7 @@ end
 
 local handled = setmetatable({}, { __mode = "k" })
 local lastAnomaly = -math.huge
-local recentObj, recentObjAt = nil, -math.huge
+local cands = {} -- object "anomaly" yang baru muncul di workspace: { o = object, t = waktu }
 
 local function kwList(v)
     if type(v) == "string" then return { string.lower(v) } end
@@ -350,15 +360,23 @@ local function nameMatches(name)
     return false
 end
 
+-- Dipanggil kalau ada PENGUMUMAN tear (atau object, kalau ANOMALY_OBJECT_TRIGGER = true).
+-- Koordinat cuma dipakai kalau ada object tear yang muncul di sekitar waktu pengumuman.
 local function triggerAnomaly()
     if os.clock() - lastAnomaly < CFG.ANOMALY_COOLDOWN then
         if CFG.DEBUG then print("[FishIt:anomaly] dilewati (cooldown)") end
         return
     end
-    lastAnomaly = os.clock()
-    task.delay(2, function() -- tunggu 2 detik biar object tear sempat ke-load (buat koordinat)
+    local t0 = os.clock()
+    lastAnomaly = t0
+    task.delay(3, function() -- tunggu sebentar biar object tear sempat ke-load
         if not running then return end
-        local obj = (recentObj and recentObj.Parent and os.clock() - recentObjAt < 20) and recentObj or nil
+        local obj
+        for i = #cands, 1, -1 do
+            local c = cands[i]
+            if c.o.Parent and c.t >= t0 - 6 then obj = c.o break end
+        end
+        if CFG.DEBUG then print("[FishIt:anomaly] kirim notif | object:", obj and obj:GetFullName() or "tidak ada") end
         local ok, err = pcall(sendAnomaly, obj)
         if not ok then
             warn("[FishIt] error kirim anomaly:", err)
@@ -388,9 +406,10 @@ track(workspace.DescendantAdded:Connect(function(o)
     if not nameMatches(o.Name) then return end
     if handled[o] or ancestorHandled(o) then return end
     handled[o] = true
-    recentObj, recentObjAt = o, os.clock()
-    if CFG.DEBUG then print("[FishIt:anomaly] object cocok:", o:GetFullName()) end
-    triggerAnomaly()
+    cands[#cands + 1] = { o = o, t = os.clock() }
+    if #cands > 10 then table.remove(cands, 1) end
+    if CFG.DEBUG then print("[FishIt:anomaly] object cocok (dicatat):", o:GetFullName()) end
+    if CFG.ANOMALY_OBJECT_TRIGGER then triggerAnomaly() end
 end))
 
 ------------------------------------------------------------
@@ -435,43 +454,86 @@ local function checkBossText(text)
 end
 
 local startClock = os.clock()
-local function checkAnomalyText(text)
-    if not running or not CFG.ENABLE_ANOMALY or not CFG.ANOMALY_WATCH_TEXT then return end
-    if os.clock() - startClock < 5 then return end -- abaikan teks yang sudah ada pas script baru jalan
-    if type(text) ~= "string" or text == "" then return end
-    local low = string.lower(text)
-    for _, kw in ipairs(kwList(CFG.ANOMALY_TEXT_KEYWORDS)) do
-        if kw ~= "" and string.find(low, kw, 1, true) then
-            if CFG.DEBUG then print("[FishIt:anomaly] teks cocok:", text) end
-            triggerAnomaly()
-            return
-        end
-    end
+
+local function plainText(s)
+    return (tostring(s or ""):gsub("<[^>]+>", "")) -- buang tag rich text
 end
 
+local function hasAnomalyKw(low)
+    for _, kw in ipairs(kwList(CFG.ANOMALY_TEXT_KEYWORDS)) do
+        if kw ~= "" and string.find(low, kw, 1, true) then return true end
+    end
+    return false
+end
+
+-- chat: cuma pesan SISTEM (bukan chat player, biar orang ngetik "anomaly" tidak memicu notif)
 pcall(function()
     track(TextChatService.MessageReceived:Connect(function(m)
         checkBossText(m.Text)
-        checkAnomalyText(m.Text)
+        if running and CFG.ENABLE_ANOMALY and CFG.ANOMALY_WATCH_TEXT
+            and not m.TextSource and os.clock() - startClock > 5
+            and hasAnomalyKw(string.lower(plainText(m.Text))) then
+            if CFG.DEBUG then print("[FishIt:anomaly] chat sistem cocok:", m.Text) end
+            triggerAnomaly()
+        end
     end))
 end)
 
 if CFG.BOSS_WATCH_GUI then
     task.spawn(function()
         local pg = LocalPlayer:WaitForChild("PlayerGui")
-        local function watchLabel(l, initial)
+        local function watchLabel(l)
             if not l:IsA("TextLabel") then return end
             checkBossText(l.Text)
-            if not initial then checkAnomalyText(l.Text) end
-            l:GetPropertyChangedSignal("Text"):Connect(function()
-                checkBossText(l.Text)
-                checkAnomalyText(l.Text)
-            end)
+            l:GetPropertyChangedSignal("Text"):Connect(function() checkBossText(l.Text) end)
         end
-        for _, d in ipairs(pg:GetDescendants()) do watchLabel(d, true) end
-        track(pg.DescendantAdded:Connect(function(d) watchLabel(d) end))
+        for _, d in ipairs(pg:GetDescendants()) do watchLabel(d) end
+        track(pg.DescendantAdded:Connect(watchLabel))
     end)
 end
+
+-- Pengumuman tear di layar (contoh: "A new Anomaly Tear has opened somewhere in the world...").
+-- Dicek berkala: notif dikirim saat ada teks berkeyword yang BARU TAMPIL / berubah isi,
+-- jadi tetap kena walau game cuma menampilkan/menyembunyikan label yang sama.
+-- Teks yang sudah ada waktu script dijalankan diabaikan.
+task.spawn(function()
+    local pg = LocalPlayer:WaitForChild("PlayerGui")
+
+    local function shown(g)
+        local p = g
+        while p and p ~= pg do
+            if p:IsA("GuiObject") and not p.Visible then return false end
+            if p:IsA("LayerCollector") and p.Enabled == false then return false end
+            p = p.Parent
+        end
+        return p == pg
+    end
+
+    local active = {}      -- label -> teks (angka diganti #) yang sedang tampil
+    local firstScan = true
+
+    while running do
+        if CFG.ENABLE_ANOMALY and CFG.ANOMALY_WATCH_TEXT then
+            local now, fired = {}, false
+            for _, d in ipairs(pg:GetDescendants()) do
+                if d:IsA("TextLabel") or d:IsA("TextButton") then
+                    local low = string.lower(plainText(d.Text))
+                    if low ~= "" and hasAnomalyKw(low) and d.TextTransparency < 0.99 and shown(d) then
+                        local norm = (low:gsub("%d+", "#"))
+                        now[d] = norm
+                        if active[d] ~= norm and not firstScan then
+                            fired = true
+                            if CFG.DEBUG then print("[FishIt:anomaly] teks layar cocok:", d:GetFullName(), "|", d.Text) end
+                        end
+                    end
+                end
+            end
+            active, firstScan = now, false
+            if fired then triggerAnomaly() end
+        end
+        task.wait(math.max(0.5, tonumber(CFG.ANOMALY_POLL_SEC) or 2))
+    end
+end)
 
 -- Kalau game pakai RemoteEvent buat boss:
 -- game:GetService("ReplicatedStorage").<path>.OnClientEvent:Connect(function(name) sendBoss(name) end)
