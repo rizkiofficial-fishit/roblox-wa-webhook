@@ -73,6 +73,7 @@ local CFG = {
     ANOMALY_TEXT_KEYWORDS  = { "anomaly" },
     ANOMALY_OBJECT_TRIGGER = false,    -- true = object "anomaly" di workspace ikut memicu notif (rawan salah: dekorasi map ikut kena). Default false: object cuma buat ambil koordinat
     ANOMALY_POLL_SEC       = 2,        -- seberapa sering cek pengumuman di layar (detik)
+    ANOMALY_PROBE          = false,    -- mode cari lokasi: tiap ada pengumuman tear, kirim laporan debug (objek baru + remote event) ke webhook UPD. Nyalakan dari menu ("Probe lokasi")
     ANOMALY_COOLDOWN  = 30,
     NEAR_RADIUS       = 250,
     DEBUG_NEW_OBJECTS = false,         -- true = print object baru di workspace (cari nama tear)
@@ -360,6 +361,124 @@ local function nameMatches(name)
     return false
 end
 
+-- ====== PROBE (debug lokasi tear) ======
+local probeLog = {} -- { t, kind = "obj"/"remote", name, text }
+local function probeAdd(kind, name, text)
+    probeLog[#probeLog + 1] = { t = os.clock(), kind = kind, name = name, text = text }
+    if #probeLog > 300 then table.remove(probeLog, 1) end
+end
+
+local function brief(v, depth)
+    local tv = typeof(v)
+    if tv == "table" then
+        if (depth or 0) >= 1 then return "{...}" end
+        local parts, c = {}, 0
+        for k, x in pairs(v) do
+            c = c + 1
+            if c > 8 then parts[#parts + 1] = "..." break end
+            parts[#parts + 1] = tostring(k) .. "=" .. brief(x, 1)
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    elseif tv == "Instance" then
+        return v:GetFullName()
+    elseif tv == "Vector3" or tv == "CFrame" then
+        return tv .. "(" .. tostring(v) .. ")"
+    end
+    return tostring(v):sub(1, 80)
+end
+
+local function probeObject(o)
+    if not (o:IsA("Model") or o:IsA("BasePart") or o:IsA("Folder")) then return end
+    local p, depth = o.Parent, 1
+    while p and p ~= workspace do depth = depth + 1 p = p.Parent end
+    if depth > 3 then return end
+    local m = o:FindFirstAncestorOfClass("Model")
+    if Players:GetPlayerFromCharacter(o) or (m and Players:GetPlayerFromCharacter(m)) then return end
+    local pos = posOf(o)
+    probeAdd("obj", o.Name, o.ClassName .. " " .. o:GetFullName()
+        .. (pos and (" @ " .. ("%.0f, %.0f, %.0f"):format(pos.X, pos.Y, pos.Z)) or ""))
+end
+
+-- pasang pendengar ke semua RemoteEvent (cuma merekam kalau ANOMALY_PROBE nyala)
+task.spawn(function()
+    local ok, list = pcall(function() return game:GetService("ReplicatedStorage"):GetDescendants() end)
+    if not ok then return end
+    for _, r in ipairs(list) do
+        if r:IsA("RemoteEvent") then
+            pcall(function()
+                track(r.OnClientEvent:Connect(function(...)
+                    if not CFG.ANOMALY_PROBE then return end
+                    local args, parts = table.pack(...), {}
+                    for i = 1, args.n do parts[#parts + 1] = brief(args[i]) end
+                    probeAdd("remote", r.Name, r.Name .. "(" .. table.concat(parts, ", "):sub(1, 220) .. ")")
+                end))
+            end)
+        end
+    end
+end)
+
+local function sendProbeReport(t0)
+    local lines = {}
+    local function add(x) lines[#lines + 1] = x end
+    local KW = { "anomal", "tear", "rift" }
+    local function hasKw(low)
+        for _, k in ipairs(KW) do if string.find(low, k, 1, true) then return true end end
+        return false
+    end
+
+    add("== OBJEK BARU di workspace (sekitar pengumuman) ==")
+    local seen, n = {}, 0
+    for _, e in ipairs(probeLog) do
+        if e.kind == "obj" and e.t >= t0 - 6 and not seen[e.text] and n < 15 then
+            seen[e.text] = true n = n + 1 add(e.text)
+        end
+    end
+    if n == 0 then add("(tidak ada)") end
+
+    add("== REMOTE EVENT (sekitar pengumuman) ==")
+    local rn, seenName = 0, {}
+    for pass = 1, 2 do
+        for _, e in ipairs(probeLog) do
+            if e.kind == "remote" and e.t >= t0 - 6 and rn < 15 then
+                local hit = hasKw(string.lower(e.text))
+                if pass == 1 and hit then
+                    rn = rn + 1 add("* " .. e.text)
+                elseif pass == 2 and not hit and not seenName[e.name] then
+                    seenName[e.name] = true rn = rn + 1 add(e.text)
+                end
+            end
+        end
+    end
+    if rn == 0 then add("(tidak ada)") end
+
+    add("== OBJEK DI MAP dengan nama anomal/tear/rift ==")
+    local en = 0
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if en >= 10 then break end
+        if (d:IsA("Model") or d:IsA("BasePart") or d:IsA("Folder")) and hasKw(string.lower(d.Name)) then
+            local m = d:FindFirstAncestorOfClass("Model")
+            if not (Players:GetPlayerFromCharacter(d) or (m and Players:GetPlayerFromCharacter(m))) then
+                local pos = posOf(d)
+                en = en + 1
+                add(d.ClassName .. " " .. d:GetFullName()
+                    .. (pos and (" @ " .. ("%.0f, %.0f, %.0f"):format(pos.X, pos.Y, pos.Z)) or ""))
+            end
+        end
+    end
+    if en == 0 then add("(tidak ada)") end
+
+    local text = (table.concat(lines, "\n"):gsub("```", "~~~")):sub(1, 3500)
+    send("UPD", {
+        username = CFG.BOT_UPDATE,
+        embeds = {{
+            title = "🔬 Probe anomaly (debug)",
+            color = 0x95A5A6,
+            description = "```\n" .. text .. "\n```",
+            footer = footerBlock("PROBE"),
+        }},
+    })
+end
+
 -- Dipanggil kalau ada PENGUMUMAN tear (atau object, kalau ANOMALY_OBJECT_TRIGGER = true).
 -- Koordinat cuma dipakai kalau ada object tear yang muncul di sekitar waktu pengumuman.
 local function triggerAnomaly()
@@ -376,6 +495,7 @@ local function triggerAnomaly()
             local c = cands[i]
             if c.o.Parent and c.t >= t0 - 6 then obj = c.o break end
         end
+        if CFG.ANOMALY_PROBE then pcall(sendProbeReport, t0) end
         if CFG.DEBUG then print("[FishIt:anomaly] kirim notif | object:", obj and obj:GetFullName() or "tidak ada") end
         local ok, err = pcall(sendAnomaly, obj)
         if not ok then
@@ -396,6 +516,7 @@ end
 
 track(workspace.DescendantAdded:Connect(function(o)
     if not running then return end
+    if CFG.ANOMALY_PROBE then pcall(probeObject, o) end
     if CFG.DEBUG_NEW_OBJECTS and (o:IsA("Model") or o:IsA("Folder"))
         and (o.Parent == workspace or (o.Parent and o.Parent.Parent == workspace))
         and not Players:GetPlayerFromCharacter(o) then
@@ -688,7 +809,7 @@ corner(minBtn)
 local content = mk("ScrollingFrame", {
     Size = UDim2.new(1, 0, 1, -34), Position = UDim2.new(0, 0, 0, 34),
     BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
-    CanvasSize = UDim2.new(0, 0, 0, 350),
+    CanvasSize = UDim2.new(0, 0, 0, 384),
 }, frame)
 
 -- bagian webhook: label + kolom URL + Simpan/Tes + status
@@ -824,6 +945,7 @@ makeToggle(1, 238, "Anomaly", "ENABLE_ANOMALY")
 makeToggle(0, 270, "Boss", "ENABLE_BOSS")
 makeToggle(1, 270, "Pet=mancing", "PET_COUNTS")
 makeToggle(0, 302, "Log console", "DEBUG")
+makeToggle(0, 334, "Probe lokasi", "ANOMALY_PROBE")
 
 -- AFK menit
 local afkRow = mk("Frame", {
