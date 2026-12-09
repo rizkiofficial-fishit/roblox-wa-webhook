@@ -400,6 +400,14 @@ local function probeObject(o)
 end
 
 -- pasang pendengar ke semua RemoteEvent (cuma merekam kalau ANOMALY_PROBE nyala)
+local probeRate = {}
+task.spawn(function()
+    while running do
+        task.wait(10)
+        probeRate = {}
+    end
+end)
+
 task.spawn(function()
     local ok, list = pcall(function() return game:GetService("ReplicatedStorage"):GetDescendants() end)
     if not ok then return end
@@ -408,6 +416,9 @@ task.spawn(function()
             pcall(function()
                 track(r.OnClientEvent:Connect(function(...)
                     if not CFG.ANOMALY_PROBE then return end
+                    local c = (probeRate[r] or 0) + 1
+                    probeRate[r] = c
+                    if c > 12 then return end -- maks 12 rekaman per remote per 10 detik
                     local args, parts = table.pack(...), {}
                     for i = 1, args.n do parts[#parts + 1] = brief(args[i]) end
                     probeAdd("remote", r.Name, r.Name .. "(" .. table.concat(parts, ", "):sub(1, 220) .. ")")
@@ -452,9 +463,11 @@ local function sendProbeReport(t0)
     if rn == 0 then add("(tidak ada)") end
 
     add("== OBJEK DI MAP dengan nama anomal/tear/rift ==")
-    local en = 0
+    local en, iter = 0, 0
     for _, d in ipairs(workspace:GetDescendants()) do
-        if en >= 10 then break end
+        if en >= 10 or iter > 80000 or not running then break end
+        iter = iter + 1
+        if iter % 1500 == 0 then task.wait() end -- nyicil, biar tidak bikin lag/macet
         if (d:IsA("Model") or d:IsA("BasePart") or d:IsA("Folder")) and hasKw(string.lower(d.Name)) then
             local m = d:FindFirstAncestorOfClass("Model")
             if not (Players:GetPlayerFromCharacter(d) or (m and Players:GetPlayerFromCharacter(m))) then
@@ -495,12 +508,18 @@ local function triggerAnomaly()
             local c = cands[i]
             if c.o.Parent and c.t >= t0 - 6 then obj = c.o break end
         end
-        if CFG.ANOMALY_PROBE then pcall(sendProbeReport, t0) end
         if CFG.DEBUG then print("[FishIt:anomaly] kirim notif | object:", obj and obj:GetFullName() or "tidak ada") end
         local ok, err = pcall(sendAnomaly, obj)
         if not ok then
             warn("[FishIt] error kirim anomaly:", err)
             setStatus("UPD", "Error anomaly: " .. tostring(err), false)
+        end
+        -- laporan probe belakangan, di thread sendiri, supaya tidak pernah menahan notif utama
+        if CFG.ANOMALY_PROBE then
+            task.spawn(function()
+                local ok2, err2 = pcall(sendProbeReport, t0)
+                if not ok2 then warn("[FishIt] error probe:", err2) end
+            end)
         end
     end)
 end
