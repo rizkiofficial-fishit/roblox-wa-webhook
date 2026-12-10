@@ -70,6 +70,7 @@ local CFG = {
 
     -- Anomaly Tear
     ANOMALY_KEYWORD   = "anomaly",     -- potongan nama object tear di workspace (boleh string atau tabel: {"anomaly","tear"})
+    ANOMALY_POS_KEYWORDS   = { "lightningbolt" }, -- object efek tear di workspace (hasil probe: Workspace.CosmeticFolder.LightningBolt) -> dipakai buat ambil KOORDINAT
     ANOMALY_WATCH_TEXT     = true,     -- deteksi juga lewat teks pengumuman (chat/GUI), tetap jalan walau object tear tidak ke-load
     ANOMALY_TEXT_KEYWORDS  = { "anomaly" },
     ANOMALY_OBJECT_TRIGGER = false,    -- true = object "anomaly" di workspace ikut memicu notif (rawan salah: dekorasi map ikut kena). Default false: object cuma buat ambil koordinat
@@ -267,7 +268,7 @@ local function islandFromCoords(pos)
         local d = (pos - i[2]).Magnitude
         if d < dist then name, dist = i[1], d end
     end
-    return name
+    return name, dist
 end
 
 local function mapNameAt(pos)
@@ -281,7 +282,9 @@ local function mapNameAt(pos)
         end
     end
     if best and bestD <= 600 then return titleCase(best) end
-    return titleCase(islandFromCoords(pos))
+    local iname, idist = islandFromCoords(pos)
+    if idist > 1500 then return "Area tidak dikenal" end
+    return titleCase(iname)
 end
 
 local function nearbyPlayers(pos)
@@ -308,8 +311,18 @@ local function posOf(o)
     return p and p.Position or nil
 end
 
-local function sendAnomaly(o)
-    local pos = o and posOf(o)
+-- titik DASAR object (x, y paling bawah, z)
+local function basePosOf(o)
+    if o:IsA("Model") then
+        local cf, size = o:GetBoundingBox()
+        return Vector3.new(cf.X, cf.Y - size.Y / 2, cf.Z)
+    elseif o:IsA("BasePart") then
+        return Vector3.new(o.Position.X, o.Position.Y - o.Size.Y / 2, o.Position.Z)
+    end
+    return posOf(o)
+end
+
+local function sendAnomaly(pos)
     local fields, description
     if pos then
         local coord = ("%.1f, %.1f, %.1f"):format(pos.X, pos.Y, pos.Z)
@@ -354,9 +367,9 @@ local function kwList(v)
     return t
 end
 
-local function nameMatches(name)
+local function nameMatches(name, list)
     local low = string.lower(name)
-    for _, kw in ipairs(kwList(CFG.ANOMALY_KEYWORD)) do
+    for _, kw in ipairs(kwList(list)) do
         if kw ~= "" and string.find(low, kw, 1, true) then return true end
     end
     return false
@@ -567,13 +580,30 @@ local function triggerAnomaly()
     lastAnomaly = t0
     task.delay(3, function() -- tunggu sebentar biar object tear sempat ke-load
         if not running then return end
-        local obj
+        -- kumpulkan object efek tear yang muncul sekitar pengumuman, ambil titik tengahnya
+        local pts = {}
         for i = #cands, 1, -1 do
             local c = cands[i]
-            if c.o.Parent and c.t >= t0 - 6 then obj = c.o break end
+            if c.o.Parent and c.t >= t0 - 6 then
+                local okp, bp = pcall(basePosOf, c.o)
+                if okp and bp then pts[#pts + 1] = bp end
+            end
         end
-        if CFG.DEBUG then print("[FishIt:anomaly] kirim notif | object:", obj and obj:GetFullName() or "tidak ada") end
-        local ok, err = pcall(sendAnomaly, obj)
+        local pos
+        if #pts > 0 then
+            local anchor = pts[1] -- yang paling baru
+            local sx, sz, n, miny = 0, 0, 0, math.huge
+            for _, bp in ipairs(pts) do
+                local dx, dz = bp.X - anchor.X, bp.Z - anchor.Z
+                if math.sqrt(dx * dx + dz * dz) <= 200 then -- cuma yang satu kelompok
+                    sx, sz, n = sx + bp.X, sz + bp.Z, n + 1
+                    if bp.Y < miny then miny = bp.Y end
+                end
+            end
+            pos = Vector3.new(sx / n, miny, sz / n)
+        end
+        if CFG.DEBUG then print("[FishIt:anomaly] kirim notif | posisi:", pos and tostring(pos) or "tidak ada") end
+        local ok, err = pcall(sendAnomaly, pos)
         if not ok then
             warn("[FishIt] error kirim anomaly:", err)
             setStatus("UPD", "Error anomaly: " .. tostring(err), false)
@@ -614,13 +644,17 @@ track(workspace.DescendantAdded:Connect(function(o)
     end
 
     if not CFG.ENABLE_ANOMALY then return end
-    if not nameMatches(o.Name) then return end
+    local isTrigger = CFG.ANOMALY_OBJECT_TRIGGER and nameMatches(o.Name, CFG.ANOMALY_KEYWORD)
+    local isPos = nameMatches(o.Name, CFG.ANOMALY_POS_KEYWORDS)
+    if not (isTrigger or isPos) then return end
     if handled[o] or ancestorHandled(o) then return end
     handled[o] = true
-    cands[#cands + 1] = { o = o, t = os.clock() }
-    if #cands > 10 then table.remove(cands, 1) end
+    if isPos then
+        cands[#cands + 1] = { o = o, t = os.clock() }
+        if #cands > 40 then table.remove(cands, 1) end
+    end
     if CFG.DEBUG then print("[FishIt:anomaly] object cocok (dicatat):", o:GetFullName()) end
-    if CFG.ANOMALY_OBJECT_TRIGGER then triggerAnomaly() end
+    if isTrigger then triggerAnomaly() end
 end))
 
 ------------------------------------------------------------
