@@ -57,6 +57,7 @@ local CFG = {
     ENABLE_AFK     = true,
     ENABLE_ANOMALY = true,
     ENABLE_BOSS    = true,
+    ENABLE_JOINLEAVE = true,           -- notif player masuk / keluar server (ke webhook UPD)
     PET_COUNTS     = true,             -- false = pet yang mancing TIDAK dianggap player mancing
     DEBUG          = false,            -- print status ke console
 
@@ -87,7 +88,7 @@ local CFG = {
 
 -- simpan/muat pengaturan menu
 local SAVE_FILE = "FishItWebhook.json"
-local SAVED = { "WEBHOOK_UPD", "WEBHOOK_AFK", "AFK_MINUTES", "ENABLE_AFK", "ENABLE_ANOMALY", "ENABLE_BOSS", "PET_COUNTS", "DEBUG" }
+local SAVED = { "WEBHOOK_UPD", "WEBHOOK_AFK", "AFK_MINUTES", "ENABLE_AFK", "ENABLE_ANOMALY", "ENABLE_BOSS", "ENABLE_JOINLEAVE", "PET_COUNTS", "DEBUG" }
 
 local function saveSettings()
     pcall(function()
@@ -428,6 +429,29 @@ task.spawn(function()
     end
 end)
 
+local function shownGui(g, pg)
+    local p = g
+    while p and p ~= pg do
+        if p:IsA("GuiObject") and not p.Visible then return false end
+        if p:IsA("LayerCollector") and p.Enabled == false then return false end
+        p = p.Parent
+    end
+    return p == pg
+end
+
+-- perubahan attribute di workspace / ReplicatedStorage (game kadang nyimpen info event di sini)
+pcall(function()
+    for _, inst in ipairs({ workspace, game:GetService("ReplicatedStorage") }) do
+        track(inst.AttributeChanged:Connect(function(name)
+            if not CFG.ANOMALY_PROBE then return end
+            local c = (probeRate[name] or 0) + 1
+            probeRate[name] = c
+            if c > 12 then return end
+            probeAdd("attr", name, "ATTR " .. inst.Name .. "." .. name .. " = " .. brief(inst:GetAttribute(name)))
+        end))
+    end
+end)
+
 local function sendProbeReport(t0)
     local lines = {}
     local function add(x) lines[#lines + 1] = x end
@@ -462,6 +486,43 @@ local function sendProbeReport(t0)
     end
     if rn == 0 then add("(tidak ada)") end
 
+    add("== ATTRIBUTE BERUBAH (sekitar pengumuman) ==")
+    local an = 0
+    for _, e in ipairs(probeLog) do
+        if e.kind == "attr" and e.t >= t0 - 6 and an < 10 then an = an + 1 add(e.text) end
+    end
+    if an == 0 then add("(tidak ada)") end
+
+    add("== ATTRIBUTE SAAT INI (workspace / ReplicatedStorage) ==")
+    local cn = 0
+    for _, inst in ipairs({ workspace, game:GetService("ReplicatedStorage") }) do
+        for k, v in pairs(inst:GetAttributes()) do
+            if cn < 20 then cn = cn + 1 add(inst.Name .. "." .. tostring(k) .. " = " .. brief(v)) end
+        end
+    end
+    if cn == 0 then add("(tidak ada)") end
+
+    add("== TEKS DI LAYAR SAAT INI ==")
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local tn, seenTxt, it = 0, {}, 0
+    if pg then
+        for _, d in ipairs(pg:GetDescendants()) do
+            it = it + 1
+            if it % 1500 == 0 then task.wait() end
+            if tn >= 30 or not running then break end
+            if d:IsA("TextLabel") or d:IsA("TextButton") then
+                local txt = (d.Text:gsub("<[^>]+>", ""))
+                txt = (txt:gsub("%s+", " "))
+                if #txt > 2 and not seenTxt[txt] and d.TextTransparency < 0.99 and shownGui(d, pg) then
+                    seenTxt[txt] = true
+                    tn = tn + 1
+                    add(txt:sub(1, 90))
+                end
+            end
+        end
+    end
+    if tn == 0 then add("(tidak ada)") end
+
     add("== OBJEK DI MAP dengan nama anomal/tear/rift ==")
     local en, iter = 0, 0
     for _, d in ipairs(workspace:GetDescendants()) do
@@ -480,7 +541,10 @@ local function sendProbeReport(t0)
     end
     if en == 0 then add("(tidak ada)") end
 
-    local text = (table.concat(lines, "\n"):gsub("```", "~~~")):sub(1, 3500)
+    local text = table.concat(lines, "\n")
+    text = (text:gsub("```", "~~~"))
+    text = (text:gsub("[^\n\32-\126]", "?")) -- buang karakter non-ASCII / byte rusak
+    text = text:sub(1, 3500)
     send("UPD", {
         username = CFG.BOT_UPDATE,
         embeds = {{
@@ -518,7 +582,14 @@ local function triggerAnomaly()
         if CFG.ANOMALY_PROBE then
             task.spawn(function()
                 local ok2, err2 = pcall(sendProbeReport, t0)
-                if not ok2 then warn("[FishIt] error probe:", err2) end
+                if not ok2 then
+                    warn("[FishIt] error probe:", err2)
+                    setStatus("UPD", "Probe error: " .. tostring(err2), false)
+                    send("UPD", {
+                        username = CFG.BOT_UPDATE,
+                        content = ("Probe error: " .. tostring(err2)):gsub("[^\n\32-\126]", "?"):sub(1, 500),
+                    })
+                end
             end)
         end
     end)
@@ -771,6 +842,67 @@ task.spawn(function()
 end)
 
 ------------------------------------------------------------
+-- 4) PLAYER MASUK / KELUAR  -> webhook UPD
+------------------------------------------------------------
+local joinedAt = {} -- plr -> { t = waktu masuk, known = true kalau masuknya kelihatan oleh script }
+for _, plr in ipairs(Players:GetPlayers()) do
+    joinedAt[plr] = { t = os.time(), known = false }
+end
+
+local function fmtDur(sec)
+    sec = math.max(0, math.floor(sec))
+    local h, m = math.floor(sec / 3600), math.floor((sec % 3600) / 60)
+    if h > 0 then return ("%d jam %d menit"):format(h, m) end
+    if m > 0 then return ("%d menit"):format(m) end
+    return ("%d detik"):format(sec)
+end
+
+local function sendJoinLeave(joined, userId, name, display, count, dur)
+    local img = getBust(userId)
+    local profile = "https://www.roblox.com/users/" .. tostring(userId) .. "/profile"
+    local author = { name = "@" .. name, url = profile }
+    if img then author.icon_url = img end
+
+    local fields = {
+        { name = "👤 Username",     value = "`" .. name .. "`",    inline = true },
+        { name = "🏷️ Display Name", value = "`" .. display .. "`", inline = true },
+        { name = "👥 Server",       value = ("`%d/%d`"):format(count, Players.MaxPlayers), inline = true },
+    }
+    if dur then
+        fields[#fields + 1] = { name = "⏱️ Durasi di server", value = "`" .. dur .. "`", inline = true }
+    end
+    fields[#fields + 1] = { name = "🔗 Profil", value = ("[Buka profil Roblox](%s)"):format(profile), inline = false }
+
+    local embed = {
+        author = author,
+        title = joined and "🟢 Player masuk server" or "🔴 Player keluar server",
+        color = joined and 0x2ECC71 or 0xE74C3C,
+        fields = fields,
+        footer = footerBlock("CORE IT UPD"),
+        timestamp = isoNow(),
+    }
+    if img then embed.thumbnail = { url = img } end
+    send("UPD", { username = CFG.BOT_UPDATE, embeds = { embed } })
+end
+
+track(Players.PlayerAdded:Connect(function(plr)
+    joinedAt[plr] = { t = os.time(), known = true }
+    if not running or not CFG.ENABLE_JOINLEAVE or plr == LocalPlayer then return end
+    local name, display, uid, count = plr.Name, plr.DisplayName, plr.UserId, #Players:GetPlayers()
+    task.spawn(function() pcall(sendJoinLeave, true, uid, name, display, count, nil) end)
+end))
+
+track(Players.PlayerRemoving:Connect(function(plr)
+    local j = joinedAt[plr]
+    joinedAt[plr] = nil
+    if not running or not CFG.ENABLE_JOINLEAVE or plr == LocalPlayer then return end
+    local name, display, uid = plr.Name, plr.DisplayName, plr.UserId
+    local count = math.max(#Players:GetPlayers() - 1, 0)
+    local dur = j and (fmtDur(os.time() - j.t) .. (j.known and "" or " (sejak script jalan)")) or nil
+    task.spawn(function() pcall(sendJoinLeave, false, uid, name, display, count, dur) end)
+end))
+
+------------------------------------------------------------
 -- MENU (GUI)
 ------------------------------------------------------------
 local function mk(class, props, parent)
@@ -828,7 +960,7 @@ corner(minBtn)
 local content = mk("ScrollingFrame", {
     Size = UDim2.new(1, 0, 1, -34), Position = UDim2.new(0, 0, 0, 34),
     BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
-    CanvasSize = UDim2.new(0, 0, 0, 384),
+    CanvasSize = UDim2.new(0, 0, 0, 416),
 }, frame)
 
 -- bagian webhook: label + kolom URL + Simpan/Tes + status
@@ -965,6 +1097,26 @@ makeToggle(0, 270, "Boss", "ENABLE_BOSS")
 makeToggle(1, 270, "Pet=mancing", "PET_COUNTS")
 makeToggle(0, 302, "Log console", "DEBUG")
 makeToggle(0, 334, "Probe lokasi", "ANOMALY_PROBE")
+makeToggle(0, 366, "Join/Leave", "ENABLE_JOINLEAVE")
+
+-- tombol tes: kirim laporan probe sekarang juga (buat ngecek jalurnya tanpa nunggu tear)
+local probeTestBtn = mk("TextButton", {
+    Size = UDim2.new(0.5, -14, 0, 26), Position = UDim2.new(0.5, 4, 0, 334),
+    BackgroundColor3 = Color3.fromRGB(70, 90, 160), Text = "Tes probe sekarang",
+    TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 11,
+}, content)
+corner(probeTestBtn)
+probeTestBtn.MouseButton1Click:Connect(function()
+    task.spawn(function()
+        setStatus("UPD", "Menyusun laporan probe...", true)
+        local ok, err = pcall(sendProbeReport, os.clock())
+        if ok then
+            setStatus("UPD", "Laporan probe diantrekan, tunggu beberapa detik di Discord.", true)
+        else
+            setStatus("UPD", "Probe error: " .. tostring(err), false)
+        end
+    end)
+end)
 
 -- AFK menit
 local afkRow = mk("Frame", {
