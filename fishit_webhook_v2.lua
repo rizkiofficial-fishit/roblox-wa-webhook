@@ -414,6 +414,45 @@ local function probeObject(o)
         .. (pos and (" @ " .. ("%.0f, %.0f, %.0f"):format(pos.X, pos.Y, pos.Z)) or ""))
 end
 
+-- deskripsi ringkas satu instance (kelas, nama, posisi, nilai, attribute)
+local function describe(o)
+    local parts = { o.ClassName .. " " .. o.Name }
+    local pos
+    pcall(function()
+        if o:IsA("Attachment") then pos = o.WorldPosition
+        elseif o:IsA("BasePart") or o:IsA("Model") then pos = posOf(o) end
+    end)
+    if pos then parts[#parts + 1] = ("@ %.0f, %.0f, %.0f"):format(pos.X, pos.Y, pos.Z) end
+    if o:IsA("ValueBase") then parts[#parts + 1] = "= " .. brief(o.Value) end
+    local kids = #o:GetChildren()
+    if kids > 0 then parts[#parts + 1] = "(" .. kids .. " anak)" end
+    local n = 0
+    for k, v in pairs(o:GetAttributes()) do
+        n = n + 1
+        if n > 4 then break end
+        parts[#parts + 1] = "[" .. tostring(k) .. "=" .. brief(v) .. "]"
+    end
+    return table.concat(parts, " ")
+end
+
+-- folder tear milik game: kalau ada isi baru pas pengumuman, itu kandidat posisi utama
+local folderCands = {}
+task.spawn(function()
+    for _, fname in ipairs({ "AnomalyTears", "AnomalyTearOpenings" }) do
+        local f = workspace:WaitForChild(fname, 20)
+        if f then
+            track(f.DescendantAdded:Connect(function(o)
+                if not running then return end
+                folderCands[#folderCands + 1] = { o = o, t = os.clock() }
+                if #folderCands > 40 then table.remove(folderCands, 1) end
+                if CFG.ANOMALY_PROBE then
+                    pcall(function() probeAdd("obj", o.Name, "TEARFOLDER " .. o:GetFullName() .. " | " .. describe(o)) end)
+                end
+            end))
+        end
+    end
+end)
+
 -- pasang pendengar ke semua RemoteEvent (cuma merekam kalau ANOMALY_PROBE nyala)
 local probeRate = {}
 task.spawn(function()
@@ -475,6 +514,28 @@ local function sendProbeReport(t0)
         return false
     end
 
+    add("== FOLDER TEAR (isi sekarang) ==")
+    do
+        local ws = workspace:FindFirstChild("WorldSetup")
+        local list = {
+            { "Workspace.AnomalyTears", workspace:FindFirstChild("AnomalyTears") },
+            { "Workspace.AnomalyTearOpenings", workspace:FindFirstChild("AnomalyTearOpenings") },
+            { "WorldSetup.AnomalyTearLocations", ws and ws:FindFirstChild("AnomalyTearLocations") },
+        }
+        for _, e in ipairs(list) do
+            local f = e[2]
+            if not f then
+                add(e[1] .. ": (tidak ada di client)")
+            else
+                add(e[1] .. " -> " .. describe(f))
+                for i, k in ipairs(f:GetChildren()) do
+                    if i > 10 then add("   ...") break end
+                    add("   " .. describe(k))
+                end
+            end
+        end
+    end
+
     add("== OBJEK BARU di workspace (sekitar pengumuman) ==")
     local seen, n = {}, 0
     for _, e in ipairs(probeLog) do
@@ -511,7 +572,7 @@ local function sendProbeReport(t0)
     local cn = 0
     for _, inst in ipairs({ workspace, game:GetService("ReplicatedStorage") }) do
         for k, v in pairs(inst:GetAttributes()) do
-            if cn < 20 then cn = cn + 1 add(inst.Name .. "." .. tostring(k) .. " = " .. brief(v)) end
+            if cn < 10 then cn = cn + 1 add(inst.Name .. "." .. tostring(k) .. " = " .. brief(v)) end
         end
     end
     if cn == 0 then add("(tidak ada)") end
@@ -523,7 +584,7 @@ local function sendProbeReport(t0)
         for _, d in ipairs(pg:GetDescendants()) do
             it = it + 1
             if it % 1500 == 0 then task.wait() end
-            if tn >= 30 or not running then break end
+            if tn >= 12 or not running then break end
             if d:IsA("TextLabel") or d:IsA("TextButton") then
                 local txt = (d.Text:gsub("<[^>]+>", ""))
                 txt = (txt:gsub("%s+", " "))
@@ -591,7 +652,18 @@ local function triggerAnomaly()
             end
         end
         local pos
-        if #pts > 0 then
+        for i = #folderCands, 1, -1 do
+            local c = folderCands[i]
+            if c.o.Parent and c.t >= t0 - 8 then
+                local okp, fp = pcall(function()
+                    if c.o:IsA("Attachment") then return c.o.WorldPosition end
+                    if c.o:IsA("Vector3Value") then return c.o.Value end
+                    return basePosOf(c.o)
+                end)
+                if okp and fp and (math.abs(fp.X) > 1 or math.abs(fp.Z) > 1) then pos = fp break end
+            end
+        end
+        if not pos and #pts > 0 then
             -- pilih kelompok titik (radius 200 stud) yang anggotanya paling banyak
             local best, bestN = pts[1], 0
             for _, a in ipairs(pts) do
