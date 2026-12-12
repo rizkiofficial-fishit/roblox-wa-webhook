@@ -130,6 +130,7 @@ local ISLANDS = {
     { "pirate cove", Vector3.new(3330, 4, 3540) }, { "crystal depths", Vector3.new(5670, -903, 15418) },
     { "gloomcamp depths", Vector3.new(5856, -880, 12246) }, { "elemental island", Vector3.new(-665, 4, 5155) },
     { "thorne room", Vector3.new(-1236, -854, 5502) },
+    { "cloudstone temple", Vector3.new(205, 672, -5610) }, -- area tear (diperkirakan dari 2 laporan probe + label di layar)
 }
 
 ------------------------------------------------------------
@@ -331,7 +332,7 @@ local function sendAnomaly(pos)
         fields = {
             { name = "📍 Map",             value = "`" .. map .. "`",   inline = true },
             { name = "👥 Server",          value = "`" .. serverInfo() .. "`", inline = true },
-            { name = "🧭 Koordinat",       value = "`" .. coord .. "`", inline = false },
+            { name = "🧭 Koordinat (perkiraan)",       value = "`" .. coord .. "`", inline = false },
             { name = "🎣 Player Terdekat", value = "```" .. near .. "```", inline = false },
             { name = "🔗 Join",            value = joinLink(),          inline = false },
         }
@@ -586,15 +587,24 @@ local function triggerAnomaly()
             local c = cands[i]
             if c.o.Parent and c.t >= t0 - 6 then
                 local okp, bp = pcall(basePosOf, c.o)
-                if okp and bp then pts[#pts + 1] = bp end
+                if okp and bp and (math.abs(bp.X) > 1 or math.abs(bp.Z) > 1) then pts[#pts + 1] = bp end
             end
         end
         local pos
         if #pts > 0 then
-            local anchor = pts[1] -- yang paling baru
+            -- pilih kelompok titik (radius 200 stud) yang anggotanya paling banyak
+            local best, bestN = pts[1], 0
+            for _, a in ipairs(pts) do
+                local cnt = 0
+                for _, b in ipairs(pts) do
+                    local dx, dz = a.X - b.X, a.Z - b.Z
+                    if math.sqrt(dx * dx + dz * dz) <= 200 then cnt = cnt + 1 end
+                end
+                if cnt > bestN then best, bestN = a, cnt end
+            end
             local sx, sz, n, miny = 0, 0, 0, math.huge
             for _, bp in ipairs(pts) do
-                local dx, dz = bp.X - anchor.X, bp.Z - anchor.Z
+                local dx, dz = bp.X - best.X, bp.Z - best.Z
                 if math.sqrt(dx * dx + dz * dz) <= 200 then -- cuma yang satu kelompok
                     sx, sz, n = sx + bp.X, sz + bp.Z, n + 1
                     if bp.Y < miny then miny = bp.Y end
